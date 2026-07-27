@@ -109,6 +109,8 @@ private final class MimoCodeLocalReader {
         var recentSessionLastTokenAt: [String: Date] = [:]
         var dailyTokens: [String: Int64] = [:]
         var trendDailyUsage: [String: PricedTokenUsage] = [:]
+        var trendDailyUsageByModel: [String: [String: PricedTokenUsage]] = [:]
+        var trendModelNamesByID: [String: String] = [:]
         var todayModels: [String: MimoModelAccumulator] = [:]
         var twentyFourHourModels: [String: MimoModelAccumulator] = [:]
         var sevenDayModels: [String: MimoModelAccumulator] = [:]
@@ -164,6 +166,13 @@ private final class MimoCodeLocalReader {
                 // Keep trend totals currency-neutral instead of combining CNY and USD.
                 dayUsage.add(tokens: current, costUSD: 0)
                 trendDailyUsage[dayKey] = dayUsage
+
+                var modelUsage = trendDailyUsageByModel[key] ?? [:]
+                var modelDayUsage = modelUsage[dayKey] ?? .zero
+                modelDayUsage.add(tokens: current, costUSD: 0)
+                modelUsage[dayKey] = modelDayUsage
+                trendDailyUsageByModel[key] = modelUsage
+                trendModelNamesByID[key] = model
             }
             if date >= sevenDayStart {
                 sevenDayTokens += visibleTokens
@@ -252,7 +261,9 @@ private final class MimoCodeLocalReader {
                 trendStart: trendStart,
                 monthStart: monthStart,
                 calendar: calendar,
-                statistics: context.statistics
+                statistics: context.statistics,
+                modelDailyUsage: trendDailyUsageByModel,
+                modelNamesByID: trendModelNamesByID
             ),
             projectBoard: projectBoard,
             toolUsages: toolUsages,
@@ -720,7 +731,9 @@ private final class MimoCodeLocalReader {
         trendStart: Date,
         monthStart: Date,
         calendar: Calendar,
-        statistics: StatisticsContext
+        statistics: StatisticsContext,
+        modelDailyUsage: [String: [String: PricedTokenUsage]] = [:],
+        modelNamesByID: [String: String] = [:]
     ) -> UsageTrend {
         var buckets: [UsageDayBucket] = []
         var cursor = calendar.startOfDay(for: trendStart)
@@ -775,6 +788,34 @@ private final class MimoCodeLocalReader {
             calendar: calendar,
             statistics: statistics
         )
+        let modelTrends = modelDailyUsage.compactMap { modelID, usage -> ModelUsageTrend? in
+            let modelTrend = makeUsageTrend(
+                dailyUsage: usage,
+                dayStart: dayStart,
+                sevenDayStart: sevenDayStart,
+                trendStart: trendStart,
+                monthStart: monthStart,
+                calendar: calendar,
+                statistics: statistics
+            )
+            guard modelTrend.activeDayCount > 0 else { return nil }
+            return ModelUsageTrend(
+                id: modelID,
+                model: modelNamesByID[modelID],
+                dayBuckets: modelTrend.dayBuckets,
+                summary: modelTrend.summary,
+                activeDayCount: modelTrend.activeDayCount
+            )
+        }
+        .sorted { lhs, rhs in
+            let lhsRecent = lhs.summary.sevenDay.tokens.visibleTotalTokens
+            let rhsRecent = rhs.summary.sevenDay.tokens.visibleTotalTokens
+            if lhsRecent != rhsRecent { return lhsRecent > rhsRecent }
+            let lhsTotal = lhs.dayBuckets.reduce(Int64(0)) { $0 + $1.tokens }
+            let rhsTotal = rhs.dayBuckets.reduce(Int64(0)) { $0 + $1.tokens }
+            if lhsTotal != rhsTotal { return lhsTotal > rhsTotal }
+            return (lhs.model ?? "") < (rhs.model ?? "")
+        }
 
         return UsageTrend(
             dayBuckets: buckets,
@@ -787,6 +828,7 @@ private final class MimoCodeLocalReader {
                 changePercent: changePercent,
                 isNewActivity: isNewActivity
             ),
+            modelTrends: modelTrends,
             month: month,
             projectedMonthCostUSD: nil,
             activeDayCount: buckets.filter { $0.tokens > 0 }.count,

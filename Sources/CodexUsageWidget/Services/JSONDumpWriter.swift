@@ -13,6 +13,7 @@ func dumpJSON(_ snapshot: MultiRuntimeUsageSnapshot) {
         "refreshedAt": runtimeISOString(snapshot.refreshedAt) ?? "",
         "aggregate": runtimeJSONObject(snapshot.aggregate),
         "runtimes": snapshot.runtimes.map { runtimeJSONObject($0) },
+        "leadership": leadershipJSONObject(snapshot.leadership),
         "compat": [
             "codex": codexSnapshot.map { runtimeJSONObject($0) } ?? NSNull()
         ] as [String: Any]
@@ -26,6 +27,72 @@ func dumpJSON(_ snapshot: MultiRuntimeUsageSnapshot) {
        let text = String(data: data, encoding: .utf8) {
         print(text)
     }
+}
+
+private func leadershipJSONObject(_ snapshot: LeadershipDashboardSnapshot) -> [String: Any] {
+    let today = snapshot.todayReport
+    return [
+        "modelVersion": snapshot.modelVersion,
+        "refreshedAt": runtimeISOString(snapshot.refreshedAt) ?? "",
+        "defaultReport": snapshot.defaultReport.map { leadershipJSONObject($0) } ?? NSNull(),
+        "today": today.map { report in
+            [
+                "agentCount": runtimeJSONValue(report.agentCount),
+                "aiHours": runtimeJSONValue(report.aiHours)
+            ] as [String: Any]
+        } ?? NSNull(),
+        "reports": snapshot.reports.map { leadershipJSONObject($0) }
+    ] as [String: Any]
+}
+
+private func leadershipJSONObject(_ report: LeadershipReport) -> [String: Any] {
+    [
+        "period": report.period.rawValue,
+        "score": runtimeJSONValue(report.score),
+        "coreScore": runtimeJSONValue(report.coreScore),
+        "title": report.title.map { title in
+            [
+                "level": title.level,
+                "name": title.name,
+                "lowerBound": title.lowerBound,
+                "upperBound": title.upperBound
+            ] as [String: Any]
+        } ?? NSNull(),
+        "maturity": report.maturity,
+        "evidenceCoverage": report.evidenceCoverage,
+        "activeDayCount": report.activeDayCount,
+        "agentCount": runtimeJSONValue(report.agentCount),
+        "aiHours": runtimeJSONValue(report.aiHours),
+        "autonomousHours": runtimeJSONValue(report.autonomousHours),
+        "averageParallelism": runtimeJSONValue(report.averageParallelism),
+        "peakConcurrency": runtimeJSONValue(report.peakConcurrency),
+        "projectCount": report.projectCount,
+        "dimensions": report.dimensions.map { dimension in
+            [
+                "kind": dimension.kind.rawValue,
+                "score": dimension.score,
+                "confidence": dimension.confidence,
+                "summaryValue": dimension.summaryValue
+            ] as [String: Any]
+        },
+        "dailyPoints": report.dailyPoints.map { point in
+            [
+                "day": runtimeISOString(point.day) ?? "",
+                "agentCount": point.agentCount,
+                "aiHours": point.aiHours,
+                "peakConcurrency": point.peakConcurrency
+            ] as [String: Any]
+        },
+        "projects": report.projects.map { project in
+            [
+                "id": project.projectID,
+                "name": project.projectName,
+                "agentCount": project.agentCount,
+                "aiHours": project.aiHours,
+                "autonomousHours": project.autonomousHours
+            ] as [String: Any]
+        }
+    ] as [String: Any]
 }
 
 private func runtimeJSONObject(_ runtime: RuntimeUsageSnapshot) -> [String: Any] {
@@ -147,6 +214,39 @@ private func runtimeJSONObject(_ local: LocalUsage) -> [String: Any] {
     }
 
     if let trend = local.usageTrend {
+        let modelTrends: Any = trend.modelTrends.map { trends in
+            trends.map { modelTrend in
+                [
+                    "id": modelTrend.id,
+                    "model": modelTrend.model ?? NSNull(),
+                    "dayCount": modelTrend.dayBuckets.count,
+                    "activeDayCount": modelTrend.activeDayCount,
+                    "sevenDay": runtimeJSONObject(modelTrend.summary.sevenDay),
+                    "dailyAverageTokens": modelTrend.summary.dailyAverageTokens,
+                    "changePercent": runtimeJSONValue(modelTrend.summary.changePercent)
+                ] as [String: Any]
+            }
+        } ?? NSNull()
+        let modelSeries: Any = trend.modelTrends.map { _ in
+            ModelUsageAreaSeriesBuilder.build(from: trend).map { series in
+                [
+                    "id": series.id,
+                    "model": runtimeJSONValue(series.model),
+                    "isAggregate": series.isAggregate,
+                    "dayCount": series.dayBuckets.count,
+                    "activeDayCount": series.activeDayCount,
+                    "sourceQuality": series.sourceQuality.rawValue,
+                    "costAvailable": series.costAvailable,
+                    "dayBuckets": series.dayBuckets.map { bucket in
+                        [
+                            "day": bucket.id,
+                            "tokens": bucket.tokens,
+                            "estimatedCostUSD": runtimeJSONValue(series.costAvailable ? bucket.usage.estimatedCostUSD : nil)
+                        ] as [String: Any]
+                    }
+                ] as [String: Any]
+            }
+        } ?? NSNull()
         object["usageTrend"] = [
             "sourceQuality": trend.sourceQuality.rawValue,
             "dayCount": trend.dayBuckets.count,
@@ -160,6 +260,9 @@ private func runtimeJSONObject(_ local: LocalUsage) -> [String: Any] {
                     "estimatedCostUSD": bucket.usage.estimatedCostUSD
                 ] as [String: Any]
             } ?? NSNull(),
+            "modelAttribution": trend.modelTrends == nil ? "unsupported" : "available",
+            "modelTrends": modelTrends,
+            "modelSeries": modelSeries,
             "changePercent": runtimeJSONValue(trend.summary.changePercent),
             "isNewActivity": trend.summary.isNewActivity,
             "month": runtimeJSONObject(trend.month),

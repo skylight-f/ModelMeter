@@ -1,9 +1,21 @@
 # codexU
 
-> [!IMPORTANT]
-> **Upgrade to v1.1.5 or later.** v1.1.5 fixes inherited token history being counted again after branching an existing Codex conversation. Forked conversations now count only usage added after the branch point. [Download the latest release](https://github.com/shanggqm/codexU/releases/latest).
+![codexU v1.2.0 AI Leadership assessment model](docs/screenshot-v1.2.0-ai-leadership.png)
 
-codexU is a macOS menu bar and desktop app for tracking OpenAI Codex / ChatGPT Codex, Claude Code, and MimoCode quota availability, local token usage, and today's task status. It keeps the information you check most in the menu bar and main window, so you can quickly see remaining quota, reset times, and daily work progress.
+## A First-of-Its-Kind AI Leadership Assessment Model
+
+codexU v1.2.0 turns a new OPC question—how many AI workers one person can lead, how long they work, and how well they are orchestrated—into a local, explainable model that compounds over time. It combines real Codex and Claude Code worker records on one timeline, then produces a rolling 28-day score from four dimensions: management span, labor leverage, orchestration, and autonomous operation.
+
+- **See the AI organization at a glance:** score, 28-day led agents, AI hours, and peak concurrency sit beside a live command-radius orbit driven by today's agents.
+- **No token-based score inflation:** only locally verifiable or derived worker lifecycles, parent-child relationships, concurrency, and autonomous runs count. Unreliable cost, delivery, and estimated intervals stay outside the score.
+- **Codex + Claude Code, evaluated together:** AI leadership represents the complete workforce you direct, without runtime filters or naïve addition of per-project peaks.
+- **Seven memorable ranks:** a fixed 0–100 progression, seven badge identities, and a living orbit turn an explainable score into a recognizable growth marker.
+- **Local and private:** evaluation stays on your Mac and does not upload usage, threads, paths, logs, or account data.
+
+> [!IMPORTANT]
+> **Upgrade to v1.2.0 or later.** v1.2.0 introduces the local AI Leadership assessment model while retaining the Codex branch token deduplication fix from v1.1.5. [Download the latest release](https://github.com/shanggqm/codexU/releases/latest).
+
+codexU is a macOS menu bar and desktop app for tracking OpenAI Codex / ChatGPT Codex, Claude Code, and MimoCode quota availability, token usage, today's tasks, and local AI leadership. It keeps the information you check most in the menu bar and main window, so you can quickly see remaining quota, reset times, daily progress, and how much AI labor one person is directing.
 
 ![codexU v1.1.0 palette gallery, settings, and main window](docs/screenshot-v1.1.0-palette-gallery.png)
 
@@ -34,10 +46,12 @@ codexU is a macOS menu bar and desktop app for tracking OpenAI Codex / ChatGPT C
 - Model details include provider, relative usage, input/cache/output prices, end-to-end estimated speed, token splits, cache hit rate, and locally estimated cost in the model's currency. Missing timing remains unavailable.
 - The overview keeps its four core periods—today, last 7 days, this month, and all time—with uncached input, cached input, and output splits.
 - Estimates the current month's API-equivalent value from OpenAI API token prices and shows progress against Plus, Pro 100, Pro 200, and the full monthly quota value. The bar uses a segmented nonlinear scale, so movement past Pro 200 remains visible and is not a linear dollar ratio.
-- Adds lower dashboard tabs for today's tasks, usage trend, project ranking, and Skill usage.
+- Leads the overview with a rank emblem and command-radius orbit for rolling 28-day AI leadership. The emblem stays locked to the orbit center, while score, 28-day led agents, 28-day AI hours, and peak concurrency form a 2×2 metric grid; orbit nodes continue to represent today's agents. The unchanged quota rings sit immediately to its right with an explicit Usage label.
+- Adds lower dashboard tabs for today's tasks, AI leadership, usage trend, project ranking, and Skill usage. AI leadership always evaluates the combined Codex and Claude Code workforce; its detail view starts with the full badge path for every rank and places the score directly on the progress track, followed by four headline metrics, four dimensions, a daily AI-hours/agents/peak combo chart, and project contributions.
 - Organizes today's tasks according to each factual source: Codex uses Recent, To continue, Scheduled, and Archived today; Claude Code uses explicit local task states for Active, Pending, Planned, and Completed. Recent activity and archival are not presented as proof of running or success.
 - Task cards prioritize title, workspace, factual time, and trusted state. Automations show the next run only when it can be determined, and only cards with a valid session deep link expose whole-card click, hover, pointer, and keyboard-focus feedback.
-- Shows a six-month daily token heatmap, a last-7-day trend summary, and previous-period comparison.
+- Codex Usage Trend shows a six-month daily token heatmap and a model activity overview with the top model, active days, active model count, and range daily average. Claude Code does not yet support model attribution and retains the existing 7-day summary.
+- Adds a Codex-only model area chart with one color per visible model and a dashed total-usage line. It defaults to the last 30 days and can switch to 60, 90, or 180 days. It also summarizes the last-7-day total, daily average, and change versus the previous seven days. It shows the top eight models plus an "Other models" aggregate, and switches the y-axis between tokens and API-equivalent estimated cost. Cost mode is explicitly unavailable when the fallback thread source has no token split.
 - Shows recent and all-time project rankings with tokens, estimated value, thread counts, and recent activity.
 - Shows top tool calls and top Skill usage to explain the structure of local Codex work.
 - Runs as a standard macOS window with a compact default layout, resizing from 820 to 1280 points without changing card order or information structure, and restoration of the previous window size. It supports Dock, system window controls, minimization, and optional background running after the main window is closed; closing the main window hides the Dock icon and keeps the menu bar item.
@@ -136,10 +150,10 @@ make release-all
 Release artifacts are written to `dist/`, for example:
 
 ```text
-dist/AgentDesk-1.1.5-mac-arm64.dmg
-dist/AgentDesk-1.1.5-mac-arm64.dmg.sha256
-dist/AgentDesk-1.1.5-mac-x86_64.dmg
-dist/AgentDesk-1.1.5-mac-x86_64.dmg.sha256
+dist/AgentDesk-1.2.0-mac-arm64.dmg
+dist/AgentDesk-1.2.0-mac-arm64.dmg.sha256
+dist/AgentDesk-1.2.0-mac-x86_64.dmg
+dist/AgentDesk-1.2.0-mac-x86_64.dmg.sha256
 ```
 
 For Developer ID signing and notarization, see [DISTRIBUTION.md](DISTRIBUTION.md).
@@ -150,9 +164,10 @@ For Developer ID signing and notarization, see [DISTRIBUTION.md](DISTRIBUTION.md
 - Local token totals: `~/.codex/state_5.sqlite`.
 - Detailed token splits: `token_count` events in `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex/archived_sessions/*.jsonl`.
 - Today's board: unarchived and archived Codex threads in the local SQLite database. The two-hour activity window means only “recent,” while archival does not imply running or success.
-- Usage trends and project rankings: aggregated from local session `token_count` events, with an approximate thread-updated-time fallback when detailed events are unavailable.
+- Usage trends and project rankings: aggregated from local session `token_count` events. Model curves use the most recent preceding `turn_context.model` from the same session; a turn context without a model clears the prior attribution and falls back to the thread model. Daily attribution falls back to approximate thread-updated-time data when detailed events are unavailable. The Codex model area chart uses a top-eight-plus-other view with a dashed total-usage line and keeps cost values explicitly API-equivalent estimates. Claude Code does not yet expose model attribution or a model area chart.
 - Tool and Skill usage: tool call and Skill load records parsed from local session events.
 - Scheduled tasks: enabled automation metadata under `~/.codex/automations/**/automation.toml`. The next run is computed locally only when cadence, timezone, and time are sufficiently explicit.
+- AI leadership: Codex reads only local thread relationships and structural `task_started` / `task_complete` events; Claude Code reads only `turn_duration` and subagent lifecycles. ScoreModel v1.3 scores only factual or derived intervals across span, leverage, orchestration, and autonomy. Estimated intervals are excluded, while evidence confidence is shown separately and does not multiply the score.
 - Claude Code historical tokens: assistant `message.usage` fields in `~/.claude/projects/**/*.jsonl`.
 - Claude Code tools, Skills, and tasks: transcript `tool_use.name` / explicit Skill attribution, plus `~/.claude/tasks/**/*.json`. When a Skill path is absent, codexU infers it from Claude Code's current personal, project, nested, plugin, and legacy-command locations; unresolved history is shown as “not located.”
 - Claude Code active quota: optional `~/Library/Caches/codexU/claude-code/statusline-snapshot.json`; without it, 5-hour and 7-day quota show `--`.
