@@ -201,27 +201,42 @@ private func runtimeJSONObject(_ local: LocalUsage) -> [String: Any] {
     ]
 
     if let detailed = local.detailedUsage {
+        let costAvailability = detailed.resolvedCostAvailability
         object["detailedUsage"] = [
-            "today": runtimeJSONObject(detailed.today),
-            "twentyFourHour": runtimeJSONObject(detailed.twentyFourHour),
-            "sevenDay": runtimeJSONObject(detailed.sevenDay),
-            "month": runtimeJSONObject(detailed.month),
-            "thirtyDay": runtimeJSONObject(detailed.thirtyDay),
-            "lifetime": runtimeJSONObject(detailed.lifetime),
+            "today": runtimeJSONObject(detailed.today, costAvailable: costAvailability.today),
+            "twentyFourHour": runtimeJSONObject(
+                detailed.twentyFourHour,
+                costAvailable: costAvailability.twentyFourHour
+            ),
+            "sevenDay": runtimeJSONObject(detailed.sevenDay, costAvailable: costAvailability.sevenDay),
+            "month": runtimeJSONObject(detailed.month, costAvailable: costAvailability.month),
+            "thirtyDay": runtimeJSONObject(detailed.thirtyDay, costAvailable: costAvailability.thirtyDay),
+            "lifetime": runtimeJSONObject(detailed.lifetime, costAvailable: costAvailability.lifetime),
             "parsedFileCount": detailed.parsedFileCount,
             "tokenEventCount": detailed.tokenEventCount
         ] as [String: Any]
     }
 
     if let trend = local.usageTrend {
+        let supportsDetailedCost = trend.sourceQuality == .detailed
+        let overallCostAvailable = supportsDetailedCost && trend.costAvailable
+        let sevenDayCostAvailable = supportsDetailedCost
+            && (trend.sevenDayCostAvailable ?? trend.costAvailable)
+        let monthCostAvailable = supportsDetailedCost
+            && (trend.monthCostAvailable ?? trend.costAvailable)
         let modelTrends: Any = trend.modelTrends.map { trends in
             trends.map { modelTrend in
-                [
+                let modelSevenDayCostAvailable = supportsDetailedCost
+                    && (modelTrend.sevenDayCostAvailable ?? sevenDayCostAvailable)
+                return [
                     "id": modelTrend.id,
                     "model": modelTrend.model ?? NSNull(),
                     "dayCount": modelTrend.dayBuckets.count,
                     "activeDayCount": modelTrend.activeDayCount,
-                    "sevenDay": runtimeJSONObject(modelTrend.summary.sevenDay),
+                    "sevenDay": runtimeJSONObject(
+                        modelTrend.summary.sevenDay,
+                        costAvailable: modelSevenDayCostAvailable
+                    ),
                     "dailyAverageTokens": modelTrend.summary.dailyAverageTokens,
                     "changePercent": runtimeJSONValue(modelTrend.summary.changePercent)
                 ] as [String: Any]
@@ -238,10 +253,15 @@ private func runtimeJSONObject(_ local: LocalUsage) -> [String: Any] {
                     "sourceQuality": series.sourceQuality.rawValue,
                     "costAvailable": series.costAvailable,
                     "dayBuckets": series.dayBuckets.map { bucket in
-                        [
+                        let dayCostAvailable = series.sourceQuality == .detailed
+                            && (bucket.costAvailable ?? series.costAvailable)
+                        return [
                             "day": bucket.id,
                             "tokens": bucket.tokens,
-                            "estimatedCostUSD": runtimeJSONValue(series.costAvailable ? bucket.usage.estimatedCostUSD : nil)
+                            "costAvailable": dayCostAvailable,
+                            "estimatedCostUSD": runtimeJSONValue(
+                                dayCostAvailable ? bucket.usage.estimatedCostUSD : nil
+                            )
                         ] as [String: Any]
                     }
                 ] as [String: Any]
@@ -249,15 +269,36 @@ private func runtimeJSONObject(_ local: LocalUsage) -> [String: Any] {
         } ?? NSNull()
         object["usageTrend"] = [
             "sourceQuality": trend.sourceQuality.rawValue,
+            "costAvailable": overallCostAvailable,
             "dayCount": trend.dayBuckets.count,
             "activeDayCount": trend.activeDayCount,
-            "sevenDay": runtimeJSONObject(trend.summary.sevenDay),
-            "dailyAverageTokens": trend.summary.dailyAverageTokens,
-            "peakDay": trend.summary.peakDay.map { bucket in
-                [
+            "sevenDay": runtimeJSONObject(
+                trend.summary.sevenDay,
+                costAvailable: sevenDayCostAvailable
+            ),
+            "dayBuckets": trend.dayBuckets.map { bucket in
+                let dayCostAvailable = supportsDetailedCost
+                    && (bucket.costAvailable ?? trend.costAvailable)
+                return [
                     "day": bucket.id,
                     "tokens": bucket.tokens,
-                    "estimatedCostUSD": bucket.usage.estimatedCostUSD
+                    "costAvailable": dayCostAvailable,
+                    "estimatedCostUSD": runtimeJSONValue(
+                        dayCostAvailable ? bucket.usage.estimatedCostUSD : nil
+                    )
+                ] as [String: Any]
+            },
+            "dailyAverageTokens": trend.summary.dailyAverageTokens,
+            "peakDay": trend.summary.peakDay.map { bucket in
+                let dayCostAvailable = supportsDetailedCost
+                    && (bucket.costAvailable ?? trend.costAvailable)
+                return [
+                    "day": bucket.id,
+                    "tokens": bucket.tokens,
+                    "costAvailable": dayCostAvailable,
+                    "estimatedCostUSD": runtimeJSONValue(
+                        dayCostAvailable ? bucket.usage.estimatedCostUSD : nil
+                    )
                 ] as [String: Any]
             } ?? NSNull(),
             "modelAttribution": trend.modelTrends == nil ? "unsupported" : "available",
@@ -265,8 +306,10 @@ private func runtimeJSONObject(_ local: LocalUsage) -> [String: Any] {
             "modelSeries": modelSeries,
             "changePercent": runtimeJSONValue(trend.summary.changePercent),
             "isNewActivity": trend.summary.isNewActivity,
-            "month": runtimeJSONObject(trend.month),
-            "projectedMonthCostUSD": runtimeJSONValue(trend.projectedMonthCostUSD)
+            "month": runtimeJSONObject(trend.month, costAvailable: monthCostAvailable),
+            "projectedMonthCostUSD": runtimeJSONValue(
+                monthCostAvailable ? trend.projectedMonthCostUSD : nil
+            )
         ] as [String: Any]
     }
 
@@ -357,6 +400,13 @@ private func runtimeJSONObject(_ usage: PricedTokenUsage) -> [String: Any] {
         ] as [String: Any],
         "estimatedCostUSD": usage.estimatedCostUSD
     ] as [String: Any]
+}
+
+private func runtimeJSONObject(_ usage: PricedTokenUsage, costAvailable: Bool) -> [String: Any] {
+    var object = runtimeJSONObject(usage)
+    object["costAvailable"] = costAvailable
+    object["estimatedCostUSD"] = runtimeJSONValue(costAvailable ? usage.estimatedCostUSD : nil)
+    return object
 }
 
 private func runtimeJSONObject(_ project: ProjectUsage) -> [String: Any] {

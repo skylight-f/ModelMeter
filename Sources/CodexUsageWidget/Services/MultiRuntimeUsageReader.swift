@@ -14,16 +14,18 @@ final class MultiRuntimeUsageReader {
 
     func load(
         statisticsPreference: StatisticsTimeZonePreference = .default,
-        generation: UInt64 = 0
+        generation: UInt64 = 0,
+        scopes: [RuntimeScope] = RuntimeScope.allCases
     ) -> MultiRuntimeUsageSnapshot {
         let span = PerformanceMonitor.shared.begin(.runtimeLoad)
         let context = RuntimeLoadContext.live(statisticsPreference: statisticsPreference)
-        let runtimeSnapshots = registry.providers.map { provider in
+        let allowedScopes = Set(scopes)
+        let runtimeSnapshots = registry.providers.filter { allowedScopes.contains($0.scope) }.map { provider in
             provider.loadSnapshot(context: context)
         }
         let refreshedAt = Date()
         let aggregate = aggregator.aggregate(runtimeSnapshots, at: refreshedAt)
-        let leadership = LeadershipDataReader().load(context: context)
+        let leadership = LeadershipDataReader().load(context: context, runtimeScopes: allowedScopes)
         let snapshot = MultiRuntimeUsageSnapshot(
             refreshedAt: refreshedAt,
             runtimes: runtimeSnapshots,

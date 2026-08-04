@@ -9,6 +9,7 @@ struct MimoCodeRuntimeProvider: RuntimeUsageProvider {
         let account = reader.loadAccount(context: context)
         let local = reader.loadLocalUsage(context: context, messages: &messages)
         let taskBoard = reader.loadTaskBoard(context: context, messages: &messages)
+        reader.appendDiagnostics(to: &messages)
 
         if local == nil {
             messages.append("暂无 MimoCode 本机用量记录")
@@ -41,18 +42,334 @@ struct MimoCodeRuntimeProvider: RuntimeUsageProvider {
 
     func loadTaskBoard(context: RuntimeLoadContext) -> TaskBoard? {
         var messages: [String] = []
-        return MimoCodeLocalReader().loadTaskBoard(context: context, messages: &messages)
+        let reader = MimoCodeLocalReader()
+        let board = reader.loadTaskBoard(context: context, messages: &messages)
+        reader.appendDiagnostics(to: &messages)
+        return board
+    }
+}
+
+private struct MimoDatabaseFingerprint: Equatable {
+    let databaseSize: Int64
+    let databaseModifiedNanoseconds: Int64
+    let walSize: Int64
+    let walModifiedNanoseconds: Int64
+}
+
+private final class MimoUsageSnapshotCache: @unchecked Sendable {
+    static let shared = MimoUsageSnapshotCache()
+
+    private struct Entry {
+        let fingerprint: MimoDatabaseFingerprint
+        let timeBucket: Int64
+        let timeZoneIdentifier: String
+        let usage: LocalUsage
+        let storedAt: Date
+    }
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private let maximumEntries = 8
+
+    func value(
+        database: URL,
+        fingerprint: MimoDatabaseFingerprint,
+        context: RuntimeLoadContext
+    ) -> LocalUsage? {
+        lock.lock()
+        defer { lock.unlock() }
+        let entry = entries[database.path]
+        guard entry?.fingerprint == fingerprint,
+              entry?.timeBucket == Self.timeBucket(context.now),
+              entry?.timeZoneIdentifier == context.statistics.resolvedIdentifier
+        else { return nil }
+        return entry?.usage
+    }
+
+    func lastKnown(database: URL) -> LocalUsage? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[database.path]?.usage
+    }
+
+    func store(
+        _ usage: LocalUsage,
+        database: URL,
+        fingerprint: MimoDatabaseFingerprint?,
+        context: RuntimeLoadContext
+    ) {
+        guard let fingerprint else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        entries[database.path] = Entry(
+            fingerprint: fingerprint,
+            timeBucket: Self.timeBucket(context.now),
+            timeZoneIdentifier: context.statistics.resolvedIdentifier,
+            usage: usage,
+            storedAt: context.now
+        )
+        if entries.count > maximumEntries,
+           let oldest = entries.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
+            entries.removeValue(forKey: oldest)
+        }
+    }
+
+    private static func timeBucket(_ date: Date) -> Int64 {
+        Int64(date.timeIntervalSince1970 / (5 * 60))
+    }
+}
+
+private func mimoDatabaseFingerprint(_ database: URL) -> MimoDatabaseFingerprint? {
+    guard let databaseValues = fileFingerprintValues(database) else { return nil }
+    let walValues = fileFingerprintValues(URL(fileURLWithPath: database.path + "-wal")) ?? (0, 0)
+    return MimoDatabaseFingerprint(
+        databaseSize: databaseValues.size,
+        databaseModifiedNanoseconds: databaseValues.modifiedNanoseconds,
+        walSize: walValues.size,
+        walModifiedNanoseconds: walValues.modifiedNanoseconds
+    )
+}
+
+private func fileFingerprintValues(_ url: URL) -> (size: Int64, modifiedNanoseconds: Int64)? {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+          let size = (attributes[.size] as? NSNumber)?.int64Value,
+          let modified = attributes[.modificationDate] as? Date
+    else { return nil }
+    return (size, Int64((modified.timeIntervalSince1970 * 1_000_000_000).rounded()))
+}
+
+private func isRegularFile(_ url: URL) -> Bool {
+    let resolved = url.resolvingSymlinksInPath()
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+          let type = attributes[.type] as? FileAttributeType
+    else { return false }
+    return type == .typeRegular
+}
+
+private func readBoundedRegularFile(_ url: URL, maximumBytes: Int) -> Data? {
+    let resolved = url.resolvingSymlinksInPath()
+    guard isRegularFile(resolved),
+          let attributes = try? FileManager.default.attributesOfItem(atPath: resolved.path),
+          let size = (attributes[.size] as? NSNumber)?.int64Value,
+          size >= 0,
+          size <= Int64(maximumBytes),
+          let handle = try? FileHandle(forReadingFrom: resolved)
+    else { return nil }
+    defer { try? handle.close() }
+    guard let data = try? handle.read(upToCount: maximumBytes + 1),
+          data.count <= maximumBytes
+    else { return nil }
+    return data
+}
+
+private struct MimoCronSchedule {
+    let expression: String
+    private let minute: MimoCronField
+    private let hour: MimoCronField
+    private let dayOfMonth: MimoCronField
+    private let month: MimoCronField
+    private let dayOfWeek: MimoCronField
+
+    init?(expression: String) {
+        let fields = expression.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard fields.count == 5,
+              let minute = MimoCronField(fields[0], range: 0...59),
+              let hour = MimoCronField(fields[1], range: 0...23),
+              let dayOfMonth = MimoCronField(fields[2], range: 1...31),
+              let month = MimoCronField(fields[3], range: 1...12),
+              let dayOfWeek = MimoCronField(fields[4], range: 0...6)
+        else { return nil }
+        self.expression = expression
+        self.minute = minute
+        self.hour = hour
+        self.dayOfMonth = dayOfMonth
+        self.month = month
+        self.dayOfWeek = dayOfWeek
+    }
+
+    var summary: String {
+        if hour.isWildcard, dayOfMonth.isWildcard, month.isWildcard, dayOfWeek.isWildcard {
+            if minute.isWildcard { return "每分钟" }
+            if let step = minute.wildcardStep { return "每 \(step) 分钟" }
+        }
+        if minute.values.count == 1,
+           hour.values.count == 1,
+           dayOfMonth.isWildcard,
+           month.isWildcard,
+           dayOfWeek.isWildcard,
+           let hour = hour.values.first,
+           let minute = minute.values.first {
+            return String(format: "每天 %02d:%02d UTC", hour, minute)
+        }
+        return "Cron \(expression) · UTC"
+    }
+
+    func nextRun(anchor: Date, taskID: String, recurring: Bool) -> Date? {
+        guard let first = baseNextRun(after: anchor) else { return nil }
+        let unit = Self.hashUnit(taskID)
+
+        if recurring {
+            let everyNMinutes = expression.range(
+                of: #"^\*/\d+ \* \* \* \*$"#,
+                options: .regularExpression
+            ) != nil
+            var utc = Calendar(identifier: .gregorian)
+            utc.timeZone = TimeZone(secondsFromGMT: 0)!
+            if everyNMinutes, utc.component(.minute, from: first).isMultiple(of: 5) {
+                let target: Date
+                if first.addingTimeInterval(-15) >= anchor {
+                    target = first
+                } else {
+                    target = baseNextRun(after: first) ?? first
+                }
+                return target.addingTimeInterval(-unit * 15)
+            }
+            guard let following = baseNextRun(after: first) else { return first }
+            let jitter = min(unit * 0.5 * following.timeIntervalSince(first), 30 * 60)
+            return first.addingTimeInterval(jitter)
+        }
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard utc.component(.minute, from: first).isMultiple(of: 30) else { return first }
+        return max(first.addingTimeInterval(-unit * 90), anchor)
+    }
+
+    private func baseNextRun(after anchor: Date) -> Date? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let startDay = calendar.startOfDay(for: anchor)
+        let limit = anchor.addingTimeInterval(365 * 24 * 60 * 60)
+        let hours = hour.values.sorted()
+        let minutes = minute.values.sorted()
+
+        for dayOffset in 0...365 {
+            guard let day = calendar.date(byAdding: .day, value: dayOffset, to: startDay) else { continue }
+            let components = calendar.dateComponents([.month, .day, .weekday], from: day)
+            guard let monthValue = components.month,
+                  let dayValue = components.day,
+                  let calendarWeekday = components.weekday,
+                  month.values.contains(monthValue)
+            else { continue }
+
+            let cronWeekday = calendarWeekday - 1
+            let matchesDayOfMonth = dayOfMonth.values.contains(dayValue)
+            let matchesDayOfWeek = dayOfWeek.values.contains(cronWeekday)
+            let matchesDay: Bool
+            if dayOfMonth.isWildcard {
+                matchesDay = dayOfWeek.isWildcard || matchesDayOfWeek
+            } else if dayOfWeek.isWildcard {
+                matchesDay = matchesDayOfMonth
+            } else {
+                matchesDay = matchesDayOfMonth || matchesDayOfWeek
+            }
+            guard matchesDay else { continue }
+
+            for hourValue in hours {
+                for minuteValue in minutes {
+                    guard let candidate = calendar.date(
+                        bySettingHour: hourValue,
+                        minute: minuteValue,
+                        second: 0,
+                        of: day
+                    ), candidate > anchor, candidate <= limit else { continue }
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func hashUnit(_ value: String) -> TimeInterval {
+        var hash: UInt32 = 0
+        for codeUnit in value.utf16 {
+            hash = hash &* 31 &+ UInt32(codeUnit)
+        }
+        return Double(hash % 1_000_000) / 1_000_000
+    }
+}
+
+private struct MimoCronField {
+    let values: Set<Int>
+    let isWildcard: Bool
+    let wildcardStep: Int?
+
+    init?(_ raw: String, range: ClosedRange<Int>) {
+        var parsed = Set<Int>()
+        var detectedWildcardStep: Int?
+
+        for component in raw.split(separator: ",").map(String.init) {
+            let stepParts = component.split(separator: "/", maxSplits: 1).map(String.init)
+            guard stepParts.count <= 2 else { return nil }
+            let base = stepParts[0]
+            let step = stepParts.count == 2 ? Int(stepParts[1]) : 1
+            guard let step, step > 0 else { return nil }
+
+            let lower: Int
+            let upper: Int
+            if base == "*" {
+                lower = range.lowerBound
+                upper = range.upperBound
+                if step > 1 { detectedWildcardStep = step }
+            } else if base.contains("-") {
+                let bounds = base.split(separator: "-", maxSplits: 1).compactMap { Int($0) }
+                guard bounds.count == 2 else { return nil }
+                lower = bounds[0]
+                upper = bounds[1]
+            } else if let value = Int(base) {
+                lower = value
+                upper = stepParts.count == 2 ? range.upperBound : value
+            } else {
+                return nil
+            }
+
+            guard range.contains(lower), range.contains(upper), lower <= upper else { return nil }
+            for value in stride(from: lower, through: upper, by: step) {
+                parsed.insert(value)
+            }
+        }
+
+        guard !parsed.isEmpty else { return nil }
+        values = parsed
+        isWildcard = raw == "*" || raw == "*/1"
+        wildcardStep = detectedWildcardStep
     }
 }
 
 private final class MimoCodeLocalReader {
+    private var didResolveDatabase = false
+    private var resolvedDatabase: URL?
+    private var didResolveSQLite = false
+    private var resolvedSQLite: URL?
+    private var cachedSessions: [MimoSession]?
+    private var cachedSessionTokenTotals: [String: Int64]?
+    private var cachedTableColumns: [String: Set<String>] = [:]
+    private var sqliteDiagnostics: [String] = []
+    private var queryFailureCount = 0
+
+    func appendDiagnostics(to messages: inout [String]) {
+        for diagnostic in sqliteDiagnostics where !messages.contains(diagnostic) {
+            messages.append(diagnostic)
+        }
+    }
+
     func loadAccount(context: RuntimeLoadContext) -> AccountInfo? {
         guard let database = databaseURL(context: context), let sqlite = sqliteURL() else { return nil }
+        let accountColumns = tableColumns("account", sqlite: sqlite, database: database)
+        guard accountColumns.contains("email") else { return nil }
+        let stateColumns = tableColumns("account_state", sqlite: sqlite, database: database)
+        let hasActiveAccount = accountColumns.contains("id")
+            && stateColumns.contains("active_account_id")
+        let stateJoin = hasActiveAccount
+            ? "LEFT JOIN account_state s ON s.active_account_id = a.id"
+            : ""
+        let activeOrder = hasActiveAccount ? "s.active_account_id IS NULL ASC," : ""
+        let updatedOrder = accountColumns.contains("time_updated") ? "a.time_updated DESC" : "a.rowid DESC"
         let query = """
         SELECT a.email AS email
         FROM account a
-        LEFT JOIN account_state s ON s.active_account_id = a.id
-        ORDER BY s.active_account_id IS NULL ASC, a.time_updated DESC
+        \(stateJoin)
+        ORDER BY \(activeOrder) \(updatedOrder)
         LIMIT 1;
         """
         let email = runSQLite(sqlite: sqlite, database: database, query: query).first?["email"] as? String
@@ -72,25 +389,58 @@ private final class MimoCodeLocalReader {
             messages.append("未找到 sqlite3")
             return nil
         }
+        if let fingerprint = mimoDatabaseFingerprint(database),
+           let cached = MimoUsageSnapshotCache.shared.value(
+               database: database,
+               fingerprint: fingerprint,
+               context: context
+           ) {
+            return cached
+        }
 
+        let importedMessagePredicate = importedMessageExclusionPredicate(
+            messageIDExpression: "m.id",
+            sessionExpression: "m.session_id",
+            sqlite: sqlite,
+            database: database
+        )
         let query = """
         SELECT
-          session_id AS sessionId,
-          time_created AS timeCreated,
-          json_extract(data, '$.tokens.total') AS totalTokens,
-          json_extract(data, '$.tokens.input') AS inputTokens,
-          json_extract(data, '$.tokens.output') AS outputTokens,
-          json_extract(data, '$.tokens.reasoning') AS reasoningTokens,
-          json_extract(data, '$.tokens.cache.read') AS cachedInputTokens,
-          json_extract(data, '$.modelID') AS model,
-          json_extract(data, '$.providerID') AS provider,
-          json_extract(data, '$.time.completed') AS timeCompleted
-        FROM message
-        WHERE json_extract(data, '$.tokens.total') IS NOT NULL
-        ORDER BY session_id ASC, time_created ASC, id ASC;
+          m.id AS messageId,
+          m.session_id AS sessionId,
+          m.time_created AS timeCreated,
+          json_extract(m.data, '$.tokens.total') AS totalTokens,
+          json_extract(m.data, '$.tokens.input') AS inputTokens,
+          json_extract(m.data, '$.tokens.output') AS outputTokens,
+          json_extract(m.data, '$.tokens.reasoning') AS reasoningTokens,
+          json_extract(m.data, '$.tokens.cache.read') AS cachedInputTokens,
+          json_extract(m.data, '$.tokens.cache.write') AS cacheWriteTokens,
+          json_extract(m.data, '$.modelID') AS model,
+          json_extract(m.data, '$.providerID') AS provider,
+          json_extract(m.data, '$.cost') AS recordedCostUSD,
+          json_extract(m.data, '$.time.completed') AS timeCompleted
+        FROM message m
+        WHERE json_valid(m.data)
+          AND json_extract(m.data, '$.role') = 'assistant'
+          AND (
+            json_extract(m.data, '$.tokens.total') IS NOT NULL
+            OR json_extract(m.data, '$.tokens.input') IS NOT NULL
+            OR json_extract(m.data, '$.tokens.output') IS NOT NULL
+            OR json_extract(m.data, '$.tokens.reasoning') IS NOT NULL
+            OR json_extract(m.data, '$.tokens.cache.read') IS NOT NULL
+            OR json_extract(m.data, '$.tokens.cache.write') IS NOT NULL
+          )
+          \(importedMessagePredicate)
+        ORDER BY m.session_id ASC, m.time_created ASC, m.id ASC;
         """
+        let failuresBeforeUsageQuery = queryFailureCount
         let events = runSQLite(sqlite: sqlite, database: database, query: query)
         guard !events.isEmpty else {
+            if queryFailureCount > failuresBeforeUsageQuery,
+               let cached = MimoUsageSnapshotCache.shared.lastKnown(database: database) {
+                messages.append("MimoCode 数据暂时读取失败，显示上次成功结果")
+                return cached
+            }
             messages.append("未找到 MimoCode token 事件")
             return nil
         }
@@ -103,13 +453,23 @@ private final class MimoCodeLocalReader {
         let thirtyDayStart = calendar.date(byAdding: .day, value: -29, to: dayStart) ?? dayStart
         let trendStart = calendar.date(byAdding: .day, value: -190, to: dayStart) ?? sevenDayStart
         let sessions = loadSessions(sqlite: sqlite, database: database)
+        let rootSessionIDs = makeRootSessionIDs(sessions: sessions)
+        let rootSessions = sessions.filter { rootSessionIDs[$0.id] == $0.id }
         var sessionTokens: [String: Int64] = [:]
+        var sessionRecordedCostUSD: [String: Double] = [:]
+        var sessionTokenEventCounts: [String: Int64] = [:]
+        var sessionCostEventCounts: [String: Int64] = [:]
         var sessionLastTokenAt: [String: Date] = [:]
         var recentSessionTokens: [String: Int64] = [:]
+        var recentSessionRecordedCostUSD: [String: Double] = [:]
+        var recentSessionTokenEventCounts: [String: Int64] = [:]
+        var recentSessionCostEventCounts: [String: Int64] = [:]
         var recentSessionLastTokenAt: [String: Date] = [:]
         var dailyTokens: [String: Int64] = [:]
         var trendDailyUsage: [String: PricedTokenUsage] = [:]
         var trendDailyUsageByModel: [String: [String: PricedTokenUsage]] = [:]
+        var trendDailyCostCoverage: [String: MimoCostCoverage] = [:]
+        var trendDailyCostCoverageByModel: [String: [String: MimoCostCoverage]] = [:]
         var trendModelNamesByID: [String: String] = [:]
         var todayModels: [String: MimoModelAccumulator] = [:]
         var twentyFourHourModels: [String: MimoModelAccumulator] = [:]
@@ -124,6 +484,12 @@ private final class MimoCodeLocalReader {
         var monthDetailed = PricedTokenUsage.zero
         var thirtyDayDetailed = PricedTokenUsage.zero
         var lifetimeDetailed = PricedTokenUsage.zero
+        var todayCostCoverage = MimoCostCoverage()
+        var twentyFourHourCostCoverage = MimoCostCoverage()
+        var sevenDayCostCoverage = MimoCostCoverage()
+        var monthCostCoverage = MimoCostCoverage()
+        var thirtyDayCostCoverage = MimoCostCoverage()
+        var lifetimeCostCoverage = MimoCostCoverage()
         var tokenEventCount = 0
         var lifetimeTokens: Int64 = 0
         var todayTokens: Int64 = 0
@@ -135,13 +501,21 @@ private final class MimoCodeLocalReader {
                   let date = mimoDate(event["timeCreated"])
             else { continue }
 
-            let cached = mimoInt64(event["cachedInputTokens"]) ?? 0
+            let cached = mimoNonnegativeSum(
+                mimoTokenCount(event["cachedInputTokens"]),
+                mimoTokenCount(event["cacheWriteTokens"])
+            )
+            let input = mimoNonnegativeSum(mimoTokenCount(event["inputTokens"]), cached)
+            let reasoning = mimoTokenCount(event["reasoningTokens"])
+            let output = mimoNonnegativeSum(mimoTokenCount(event["outputTokens"]), reasoning)
+            let componentTotal = mimoNonnegativeSum(input, output)
+            let storedTotal = mimoInt64(event["totalTokens"]).map { min(max($0, 0), 1_000_000_000_000) }
             let current = TokenBreakdown(
-                inputTokens: (mimoInt64(event["inputTokens"]) ?? 0) + cached,
+                inputTokens: input,
                 cachedInputTokens: cached,
-                outputTokens: mimoInt64(event["outputTokens"]) ?? 0,
-                reasoningOutputTokens: mimoInt64(event["reasoningTokens"]) ?? 0,
-                totalTokens: mimoInt64(event["totalTokens"]) ?? 0
+                outputTokens: output,
+                reasoningOutputTokens: reasoning,
+                totalTokens: storedTotal ?? componentTotal
             )
             guard !current.isZero else { continue }
 
@@ -149,68 +523,178 @@ private final class MimoCodeLocalReader {
             let provider = mimoProviderName(mimoString(event["provider"]), model: model)
             let key = "\(provider)|\(model)"
             let price = modelUsageTokenPrice(for: model)
-            let estimatedCost = estimatedModelUsageCost(tokens: current, price: price)
+            // MiMoCode also writes zero when a provider has no pricing metadata,
+            // so a zero value cannot prove that a non-empty message was free.
+            let recordedCostUSD = mimoDouble(event["recordedCostUSD"]).flatMap { $0 > 0 ? $0 : nil }
+            let referenceCost = estimatedMimoReferenceCost(tokens: current, price: price)
+            let cost: MimoCostObservation?
+            if let recordedCostUSD {
+                cost = MimoCostObservation(amount: recordedCostUSD, currency: .usd, source: .recorded)
+            } else if let referenceCost {
+                cost = MimoCostObservation(amount: referenceCost, currency: price.currency, source: .reference)
+            } else {
+                cost = nil
+            }
             let completedAt = mimoDate(event["timeCompleted"])
             let duration = completedAt.map { max(0, $0.timeIntervalSince(date)) }
             let visibleTokens = current.visibleTotalTokens
             tokenEventCount += 1
+            lifetimeCostCoverage.record(hasRecordedCost: recordedCostUSD != nil)
             lifetimeTokens += visibleTokens
             sessionTokens[sessionId, default: 0] += visibleTokens
+            sessionTokenEventCounts[sessionId, default: 0] += 1
+            if let recordedCostUSD {
+                sessionRecordedCostUSD[sessionId, default: 0] += recordedCostUSD
+                sessionCostEventCounts[sessionId, default: 0] += 1
+            }
             sessionLastTokenAt[sessionId] = maxDate(sessionLastTokenAt[sessionId], date)
-            lifetimeDetailed.add(tokens: current, costUSD: 0)
-            add(tokens: current, cost: estimatedCost, model: model, provider: provider, duration: duration, key: key, to: &lifetimeModels)
+            lifetimeDetailed.add(tokens: current, costUSD: recordedCostUSD ?? 0)
+            add(tokens: current, cost: cost, model: model, provider: provider, duration: duration, key: key, to: &lifetimeModels)
             if date >= trendStart {
                 let dayKey = context.statistics.dayKey(for: date)
                 var dayUsage = trendDailyUsage[dayKey] ?? .zero
-                // A MimoCode database can contain models priced in different currencies.
-                // Keep trend totals currency-neutral instead of combining CNY and USD.
-                dayUsage.add(tokens: current, costUSD: 0)
+                // MiMoCode records message cost in USD. Reference estimates stay on the
+                // per-model surface so CNY and USD are never mixed in aggregate trends.
+                dayUsage.add(tokens: current, costUSD: recordedCostUSD ?? 0)
                 trendDailyUsage[dayKey] = dayUsage
 
                 var modelUsage = trendDailyUsageByModel[key] ?? [:]
                 var modelDayUsage = modelUsage[dayKey] ?? .zero
-                modelDayUsage.add(tokens: current, costUSD: 0)
+                modelDayUsage.add(tokens: current, costUSD: recordedCostUSD ?? 0)
                 modelUsage[dayKey] = modelDayUsage
                 trendDailyUsageByModel[key] = modelUsage
+                var dayCoverage = trendDailyCostCoverage[dayKey] ?? MimoCostCoverage()
+                dayCoverage.record(hasRecordedCost: recordedCostUSD != nil)
+                trendDailyCostCoverage[dayKey] = dayCoverage
+                var modelCoverage = trendDailyCostCoverageByModel[key] ?? [:]
+                var modelDayCoverage = modelCoverage[dayKey] ?? MimoCostCoverage()
+                modelDayCoverage.record(hasRecordedCost: recordedCostUSD != nil)
+                modelCoverage[dayKey] = modelDayCoverage
+                trendDailyCostCoverageByModel[key] = modelCoverage
                 trendModelNamesByID[key] = model
             }
             if date >= sevenDayStart {
+                sevenDayCostCoverage.record(hasRecordedCost: recordedCostUSD != nil)
                 sevenDayTokens += visibleTokens
                 recentSessionTokens[sessionId, default: 0] += visibleTokens
+                recentSessionTokenEventCounts[sessionId, default: 0] += 1
+                if let recordedCostUSD {
+                    recentSessionRecordedCostUSD[sessionId, default: 0] += recordedCostUSD
+                    recentSessionCostEventCounts[sessionId, default: 0] += 1
+                }
                 recentSessionLastTokenAt[sessionId] = maxDate(recentSessionLastTokenAt[sessionId], date)
                 dailyTokens[context.statistics.dayKey(for: date), default: 0] += visibleTokens
-                sevenDayDetailed.add(tokens: current, costUSD: 0)
-                add(tokens: current, cost: estimatedCost, model: model, provider: provider, duration: duration, key: key, to: &sevenDayModels)
+                sevenDayDetailed.add(tokens: current, costUSD: recordedCostUSD ?? 0)
+                add(tokens: current, cost: cost, model: model, provider: provider, duration: duration, key: key, to: &sevenDayModels)
                 let dayKey = context.statistics.dayKey(for: date)
                 var trendDay = sevenDayTrendModels[dayKey] ?? (calendar.startOfDay(for: date), [:])
-                add(tokens: current, cost: estimatedCost, model: model, provider: provider, duration: duration, key: key, to: &trendDay.models)
+                add(tokens: current, cost: cost, model: model, provider: provider, duration: duration, key: key, to: &trendDay.models)
                 sevenDayTrendModels[dayKey] = trendDay
             }
             if date >= monthStart {
-                monthDetailed.add(tokens: current, costUSD: 0)
-                add(tokens: current, cost: estimatedCost, model: model, provider: provider, duration: duration, key: key, to: &monthModels)
+                monthCostCoverage.record(hasRecordedCost: recordedCostUSD != nil)
+                monthDetailed.add(tokens: current, costUSD: recordedCostUSD ?? 0)
+                add(tokens: current, cost: cost, model: model, provider: provider, duration: duration, key: key, to: &monthModels)
             }
             if date >= thirtyDayStart {
-                thirtyDayDetailed.add(tokens: current, costUSD: 0)
-                add(tokens: current, cost: estimatedCost, model: model, provider: provider, duration: duration, key: key, to: &thirtyDayModels)
+                thirtyDayCostCoverage.record(hasRecordedCost: recordedCostUSD != nil)
+                thirtyDayDetailed.add(tokens: current, costUSD: recordedCostUSD ?? 0)
+                add(tokens: current, cost: cost, model: model, provider: provider, duration: duration, key: key, to: &thirtyDayModels)
             }
             if date >= twentyFourHourStart {
-                twentyFourHourDetailed.add(tokens: current, costUSD: 0)
-                add(tokens: current, cost: estimatedCost, model: model, provider: provider, duration: duration, key: key, to: &twentyFourHourModels)
+                twentyFourHourCostCoverage.record(hasRecordedCost: recordedCostUSD != nil)
+                twentyFourHourDetailed.add(tokens: current, costUSD: recordedCostUSD ?? 0)
+                add(tokens: current, cost: cost, model: model, provider: provider, duration: duration, key: key, to: &twentyFourHourModels)
             }
             if date >= dayStart {
+                todayCostCoverage.record(hasRecordedCost: recordedCostUSD != nil)
                 todayTokens += visibleTokens
-                todayDetailed.add(tokens: current, costUSD: 0)
-                add(tokens: current, cost: estimatedCost, model: model, provider: provider, duration: duration, key: key, to: &todayModels)
+                todayDetailed.add(tokens: current, costUSD: recordedCostUSD ?? 0)
+                add(tokens: current, cost: cost, model: model, provider: provider, duration: duration, key: key, to: &todayModels)
             }
             lastUpdatedAt = maxDate(lastUpdatedAt, date)
         }
 
-        let recentThreads = sessions.prefix(5).map { session in
+        let detailedCostAvailability = DetailedUsageCostAvailability(
+            today: todayCostCoverage.isComplete,
+            twentyFourHour: twentyFourHourCostCoverage.isComplete,
+            sevenDay: sevenDayCostCoverage.isComplete,
+            month: monthCostCoverage.isComplete,
+            thirtyDay: thirtyDayCostCoverage.isComplete,
+            lifetime: lifetimeCostCoverage.isComplete
+        )
+        if !detailedCostAvailability.today { todayDetailed.estimatedCostUSD = 0 }
+        if !detailedCostAvailability.twentyFourHour { twentyFourHourDetailed.estimatedCostUSD = 0 }
+        if !detailedCostAvailability.sevenDay { sevenDayDetailed.estimatedCostUSD = 0 }
+        if !detailedCostAvailability.month { monthDetailed.estimatedCostUSD = 0 }
+        if !detailedCostAvailability.thirtyDay { thirtyDayDetailed.estimatedCostUSD = 0 }
+        if !detailedCostAvailability.lifetime { lifetimeDetailed.estimatedCostUSD = 0 }
+
+        let dailyCostAvailability = trendDailyCostCoverage.mapValues(\.isComplete)
+        let modelDailyCostAvailability = trendDailyCostCoverageByModel.mapValues { coverageByDay in
+            coverageByDay.mapValues(\.isComplete)
+        }
+        for (dayKey, available) in dailyCostAvailability where !available {
+            trendDailyUsage[dayKey]?.estimatedCostUSD = 0
+        }
+        for (modelID, coverageByDay) in modelDailyCostAvailability {
+            for (dayKey, available) in coverageByDay where !available {
+                trendDailyUsageByModel[modelID]?[dayKey]?.estimatedCostUSD = 0
+            }
+        }
+        if !lifetimeCostCoverage.isComplete {
+            messages.append("部分 MimoCode 消息缺少上游成本估算；仅隐藏受影响时间范围的汇总费用")
+        }
+
+        let attributedSessionTokens = aggregateByRoot(sessionValues: sessionTokens, rootSessionIDs: rootSessionIDs)
+        let attributedSessionCosts = aggregateByRoot(sessionValues: sessionRecordedCostUSD, rootSessionIDs: rootSessionIDs)
+        let attributedSessionTokenEventCounts = aggregateByRoot(
+            sessionValues: sessionTokenEventCounts,
+            rootSessionIDs: rootSessionIDs
+        )
+        let attributedSessionCostEventCounts = aggregateByRoot(
+            sessionValues: sessionCostEventCounts,
+            rootSessionIDs: rootSessionIDs
+        )
+        let completeAttributedSessionCosts = attributedSessionCosts.filter { sessionID, _ in
+            let eventCount = attributedSessionTokenEventCounts[sessionID] ?? 0
+            return eventCount > 0 && attributedSessionCostEventCounts[sessionID] == eventCount
+        }
+        let attributedSessionLastTokenAt = aggregateDatesByRoot(
+            sessionValues: sessionLastTokenAt,
+            rootSessionIDs: rootSessionIDs
+        )
+        let attributedRecentSessionTokens = aggregateByRoot(
+            sessionValues: recentSessionTokens,
+            rootSessionIDs: rootSessionIDs
+        )
+        let attributedRecentSessionCosts = aggregateByRoot(
+            sessionValues: recentSessionRecordedCostUSD,
+            rootSessionIDs: rootSessionIDs
+        )
+        let attributedRecentSessionTokenEventCounts = aggregateByRoot(
+            sessionValues: recentSessionTokenEventCounts,
+            rootSessionIDs: rootSessionIDs
+        )
+        let attributedRecentSessionCostEventCounts = aggregateByRoot(
+            sessionValues: recentSessionCostEventCounts,
+            rootSessionIDs: rootSessionIDs
+        )
+        let completeAttributedRecentSessionCosts = attributedRecentSessionCosts.filter { sessionID, _ in
+            let eventCount = attributedRecentSessionTokenEventCounts[sessionID] ?? 0
+            return eventCount > 0 && attributedRecentSessionCostEventCounts[sessionID] == eventCount
+        }
+        let attributedRecentSessionLastTokenAt = aggregateDatesByRoot(
+            sessionValues: recentSessionLastTokenAt,
+            rootSessionIDs: rootSessionIDs
+        )
+        cachedSessionTokenTotals = sessionTokens
+
+        let recentThreads = rootSessions.prefix(5).map { session in
             LocalThread(
                 id: session.id,
                 title: session.title,
-                tokens: sessionTokens[session.id] ?? 0,
+                tokens: attributedSessionTokens[session.id] ?? 0,
                 updatedAt: session.updatedAt,
                 model: nil,
                 cwd: session.directory,
@@ -218,25 +702,35 @@ private final class MimoCodeLocalReader {
             )
         }
         let projectBoard = makeProjectBoard(
-            sessions: sessions,
-            sessionTokens: sessionTokens,
-            sessionLastTokenAt: sessionLastTokenAt,
-            recentSessionTokens: recentSessionTokens,
-            recentSessionLastTokenAt: recentSessionLastTokenAt
+            sessions: rootSessions,
+            sessionTokens: attributedSessionTokens,
+            sessionCosts: completeAttributedSessionCosts,
+            sessionLastTokenAt: attributedSessionLastTokenAt,
+            recentSessionTokens: attributedRecentSessionTokens,
+            recentSessionCosts: completeAttributedRecentSessionCosts,
+            recentSessionLastTokenAt: attributedRecentSessionLastTokenAt
         )
         let toolUsages = loadToolUsages(
             sqlite: sqlite,
             database: database,
-            sessionTokens: sessionTokens
+            sessionTokens: sessionTokens,
+            sessionRecordedCosts: sessionRecordedCostUSD,
+            sessionsWithCompleteCost: Set(sessionTokenEventCounts.compactMap { sessionID, eventCount in
+                eventCount > 0 && sessionCostEventCounts[sessionID] == eventCount ? sessionID : nil
+            })
         )
-        let skillUsages = loadSkillUsages(sqlite: sqlite, database: database)
+        let skillUsages = loadSkillUsages(
+            sqlite: sqlite,
+            database: database,
+            rootSessionIDs: rootSessionIDs
+        )
 
-        return LocalUsage(
+        let usage = LocalUsage(
             lifetimeTokens: lifetimeTokens,
             todayTokens: todayTokens,
             sevenDayTokens: sevenDayTokens,
-            threadCount: sessions.count,
-            lastUpdatedAt: lastUpdatedAt ?? sessions.compactMap(\.updatedAt).max(),
+            threadCount: rootSessions.count,
+            lastUpdatedAt: lastUpdatedAt ?? rootSessions.compactMap(\.updatedAt).max(),
             dailyBuckets: sevenDayBuckets(
                 dailyTokens: dailyTokens,
                 dayStart: dayStart,
@@ -252,7 +746,8 @@ private final class MimoCodeLocalReader {
                 thirtyDay: thirtyDayDetailed,
                 lifetime: lifetimeDetailed,
                 parsedFileCount: tokenEventCount > 0 ? 1 : 0,
-                tokenEventCount: tokenEventCount
+                tokenEventCount: tokenEventCount,
+                costAvailability: detailedCostAvailability
             ),
             usageTrend: makeUsageTrend(
                 dailyUsage: trendDailyUsage,
@@ -263,7 +758,9 @@ private final class MimoCodeLocalReader {
                 calendar: calendar,
                 statistics: context.statistics,
                 modelDailyUsage: trendDailyUsageByModel,
-                modelNamesByID: trendModelNamesByID
+                modelNamesByID: trendModelNamesByID,
+                dailyCostAvailability: dailyCostAvailability,
+                modelDailyCostAvailability: modelDailyCostAvailability
             ),
             projectBoard: projectBoard,
             toolUsages: toolUsages,
@@ -283,24 +780,35 @@ private final class MimoCodeLocalReader {
                 )
             )
         )
+        MimoUsageSnapshotCache.shared.store(
+            usage,
+            database: database,
+            fingerprint: mimoDatabaseFingerprint(database),
+            context: context
+        )
+        return usage
     }
 
     private func makeProjectBoard(
         sessions: [MimoSession],
         sessionTokens: [String: Int64],
+        sessionCosts: [String: Double],
         sessionLastTokenAt: [String: Date],
         recentSessionTokens: [String: Int64],
+        recentSessionCosts: [String: Double],
         recentSessionLastTokenAt: [String: Date]
     ) -> ProjectBoard {
         ProjectBoard(
             recentProjects: makeProjects(
                 sessions: sessions,
                 tokensBySession: recentSessionTokens,
+                costsBySession: recentSessionCosts,
                 lastTokenAtBySession: recentSessionLastTokenAt
             ),
             allProjects: makeProjects(
                 sessions: sessions,
                 tokensBySession: sessionTokens,
+                costsBySession: sessionCosts,
                 lastTokenAtBySession: sessionLastTokenAt
             )
         )
@@ -309,6 +817,7 @@ private final class MimoCodeLocalReader {
     private func makeProjects(
         sessions: [MimoSession],
         tokensBySession: [String: Int64],
+        costsBySession: [String: Double],
         lastTokenAtBySession: [String: Date]
     ) -> [ProjectUsage] {
         var projects: [String: MimoProjectAccumulator] = [:]
@@ -326,6 +835,7 @@ private final class MimoCodeLocalReader {
             project.add(
                 sessionID: session.id,
                 tokens: tokens,
+                recordedCostUSD: costsBySession[session.id],
                 lastActiveAt: lastTokenAtBySession[session.id] ?? session.updatedAt
             )
             projects[projectID] = project
@@ -341,18 +851,28 @@ private final class MimoCodeLocalReader {
     private func loadToolUsages(
         sqlite: URL,
         database: URL,
-        sessionTokens: [String: Int64]
+        sessionTokens: [String: Int64],
+        sessionRecordedCosts: [String: Double],
+        sessionsWithCompleteCost: Set<String>
     ) -> [ToolUsage] {
+        let partColumns = tableColumns("part", sqlite: sqlite, database: database)
+        guard partColumns.contains("session_id"), partColumns.contains("data") else { return [] }
+        let importedPartPredicate = importedPartExclusionPredicate(
+            partAlias: "pt",
+            sqlite: sqlite,
+            database: database
+        )
         let query = """
         SELECT
-          session_id AS sessionId,
-          json_extract(data, '$.tool') AS tool,
+          pt.session_id AS sessionId,
+          json_extract(pt.data, '$.tool') AS tool,
           COUNT(*) AS callCount
-        FROM part
-        WHERE json_valid(data)
-          AND json_extract(data, '$.type') = 'tool'
-          AND json_extract(data, '$.tool') IS NOT NULL
-        GROUP BY session_id, json_extract(data, '$.tool');
+        FROM part pt
+        WHERE json_valid(pt.data)
+          AND json_extract(pt.data, '$.type') = 'tool'
+          AND json_extract(pt.data, '$.tool') IS NOT NULL
+          \(importedPartPredicate)
+        GROUP BY pt.session_id, json_extract(pt.data, '$.tool');
         """
         let rows = runSQLite(sqlite: sqlite, database: database, query: query)
         var callsBySession: [String: [(name: String, count: Int)]] = [:]
@@ -370,6 +890,9 @@ private final class MimoCodeLocalReader {
         for (sessionID, calls) in callsBySession {
             let totalCalls = calls.reduce(0) { $0 + $1.count }
             let tokens = sessionTokens[sessionID] ?? 0
+            let recordedCostUSD = sessionsWithCompleteCost.contains(sessionID)
+                ? sessionRecordedCosts[sessionID]
+                : nil
             for call in calls {
                 var tool = tools[call.name] ?? MimoToolAccumulator(name: call.name)
                 let estimatedTokens: Int64
@@ -380,7 +903,14 @@ private final class MimoCodeLocalReader {
                 } else {
                     estimatedTokens = 0
                 }
-                tool.add(callCount: call.count, estimatedTokens: estimatedTokens)
+                let allocatedCostUSD = recordedCostUSD.map {
+                    totalCalls > 0 ? $0 * Double(call.count) / Double(totalCalls) : 0
+                }
+                tool.add(
+                    callCount: call.count,
+                    estimatedTokens: estimatedTokens,
+                    recordedCostUSD: allocatedCostUSD
+                )
                 tools[call.name] = tool
             }
         }
@@ -392,18 +922,31 @@ private final class MimoCodeLocalReader {
             }
     }
 
-    private func loadSkillUsages(sqlite: URL, database: URL) -> [SkillUsage] {
+    private func loadSkillUsages(
+        sqlite: URL,
+        database: URL,
+        rootSessionIDs: [String: String]
+    ) -> [SkillUsage] {
+        let partColumns = tableColumns("part", sqlite: sqlite, database: database)
+        guard partColumns.contains("session_id"), partColumns.contains("data") else { return [] }
+        let timeCreatedExpression = partColumns.contains("time_created") ? "pt.time_created" : "NULL"
+        let importedPartPredicate = importedPartExclusionPredicate(
+            partAlias: "pt",
+            sqlite: sqlite,
+            database: database
+        )
         let query = """
         SELECT
-          session_id AS sessionId,
-          time_created AS timeCreated,
-          json_extract(data, '$.state.input.name') AS skillName,
-          json_extract(data, '$.state.metadata.dir') AS skillDirectory
-        FROM part
-        WHERE json_valid(data)
-          AND json_extract(data, '$.type') = 'tool'
-          AND json_extract(data, '$.tool') = 'skill'
-        ORDER BY time_created ASC;
+          pt.session_id AS sessionId,
+          \(timeCreatedExpression) AS timeCreated,
+          json_extract(pt.data, '$.state.input.name') AS skillName,
+          json_extract(pt.data, '$.state.metadata.dir') AS skillDirectory
+        FROM part pt
+        WHERE json_valid(pt.data)
+          AND json_extract(pt.data, '$.type') = 'tool'
+          AND json_extract(pt.data, '$.tool') = 'skill'
+          \(importedPartPredicate)
+        ORDER BY timeCreated ASC;
         """
         let rows = runSQLite(sqlite: sqlite, database: database, query: query)
         var skills: [String: MimoSkillAccumulator] = [:]
@@ -423,7 +966,10 @@ private final class MimoCodeLocalReader {
             let name = rawName.isEmpty ? fallbackName : rawName
             let key = path.isEmpty ? name : path
             var skill = skills[key] ?? MimoSkillAccumulator(name: name, path: path)
-            skill.add(sessionID: sessionID, at: mimoDate(row["timeCreated"]))
+            skill.add(
+                sessionID: rootSessionIDs[sessionID] ?? sessionID,
+                at: mimoDate(row["timeCreated"])
+            )
             skills[key] = skill
         }
         return skills.values
@@ -443,38 +989,49 @@ private final class MimoCodeLocalReader {
             return nil
         }
 
-        let sessions = loadSessions(sqlite: sqlite, database: database)
+        let allSessions = loadSessions(sqlite: sqlite, database: database)
+        let rootSessionIDs = makeRootSessionIDs(sessions: allSessions)
+        let sessions = allSessions.filter { rootSessionIDs[$0.id] == $0.id }
         let dayStart = context.statistics.calendar.startOfDay(for: context.now)
         let activeCutoff = context.now.addingTimeInterval(-2 * 60 * 60)
         let dayStartMilliseconds = Int64(dayStart.timeIntervalSince1970 * 1_000)
-        let taskQuery = """
-        WITH token_totals AS (
-          SELECT
-            session_id,
-            CAST(SUM(COALESCE(json_extract(data, '$.tokens.total'), 0)) AS INTEGER) AS tokens
-          FROM message
-          WHERE json_valid(data)
-            AND json_extract(data, '$.tokens.total') IS NOT NULL
-          GROUP BY session_id
-        )
-        SELECT
-          t.id AS taskId,
-          t.session_id AS sessionId,
-          t.status,
-          t.summary,
-          t.last_event_at AS updatedAt,
-          s.title AS sessionTitle,
-          s.directory,
-          COALESCE(NULLIF(p.worktree, ''), s.directory) AS projectPath,
-          COALESCE(token_totals.tokens, 0) AS tokens
-        FROM task t
-        JOIN session s ON s.id = t.session_id
-        LEFT JOIN project p ON p.id = s.project_id
-        LEFT JOIN token_totals ON token_totals.session_id = t.session_id
-        WHERE t.last_event_at >= \(dayStartMilliseconds)
-        ORDER BY t.last_event_at DESC;
-        """
-        let taskRows = runSQLite(sqlite: sqlite, database: database, query: taskQuery)
+        let taskColumns = tableColumns("task", sqlite: sqlite, database: database)
+        let sessionColumns = tableColumns("session", sqlite: sqlite, database: database)
+        let topLevelTaskPredicate = taskColumns.contains("parent_task_id")
+            ? "AND t.parent_task_id IS NULL"
+            : ""
+        let rootSessionPredicate = sessionColumns.contains("parent_id")
+            ? "AND s.parent_id IS NULL"
+            : ""
+        let requiredTaskColumns: Set<String> = ["id", "session_id", "status", "last_event_at"]
+        let taskRows: [[String: Any]]
+        if requiredTaskColumns.isSubset(of: taskColumns) {
+            let summaryExpression = taskColumns.contains("summary") ? "t.summary" : "NULL"
+            let taskQuery = """
+            SELECT
+              t.id AS taskId,
+              t.session_id AS sessionId,
+              t.status,
+              \(summaryExpression) AS summary,
+              t.last_event_at AS updatedAt,
+              s.title AS sessionTitle,
+              s.directory,
+              COALESCE(NULLIF(p.worktree, ''), s.directory) AS projectPath
+            FROM task t
+            JOIN session s ON s.id = t.session_id
+            LEFT JOIN project p ON p.id = s.project_id
+            WHERE (
+              LOWER(t.status) IN ('open', 'pending', 'in_progress', 'running', 'active', 'blocked', 'scheduled', 'cron')
+              OR t.last_event_at >= \(dayStartMilliseconds)
+            )
+            \(topLevelTaskPredicate)
+            \(rootSessionPredicate)
+            ORDER BY t.last_event_at DESC;
+            """
+            taskRows = runSQLite(sqlite: sqlite, database: database, query: taskQuery)
+        } else {
+            taskRows = []
+        }
         var columns: [TaskColumnKind: [TaskItem]] = [:]
         var representedSessionIDs = Set<String>()
 
@@ -493,12 +1050,15 @@ private final class MimoCodeLocalReader {
                 sessionTitle: mimoString(row["sessionTitle"]),
                 projectPath: mimoString(row["projectPath"]) ?? mimoString(row["directory"]) ?? "",
                 updatedAt: mimoDate(row["updatedAt"]),
-                tokens: mimoInt64(row["tokens"]),
+                tokens: nil,
                 kind: kind
             ))
         }
 
-        let fallbackTokens = loadSessionTokenTotals(sqlite: sqlite, database: database)
+        let fallbackTokens = aggregateByRoot(
+            sessionValues: loadSessionTokenTotals(sqlite: sqlite, database: database),
+            rootSessionIDs: rootSessionIDs
+        )
         for session in sessions where !representedSessionIDs.contains(session.id)
             && ((session.updatedAt ?? .distantPast) >= dayStart || (session.archivedAt ?? .distantPast) >= dayStart) {
             let kind: TaskColumnKind
@@ -516,17 +1076,106 @@ private final class MimoCodeLocalReader {
             ))
         }
 
+        columns[.scheduled, default: []].append(contentsOf: loadScheduledTasks(
+            sessions: sessions,
+            context: context,
+            messages: &messages
+        ))
+
         return TaskBoard(refreshedAt: context.now, columns: [
             makeColumn(.active, title: "进行中", items: columns[.active] ?? []),
             makeColumn(.pending, title: "待处理", items: columns[.pending] ?? []),
-            makeColumn(.scheduled, title: "定时", items: []),
+            makeColumn(.scheduled, title: "定时", items: columns[.scheduled] ?? []),
             makeColumn(.done, title: "完成", items: columns[.done] ?? [])
         ])
     }
 
     private func makeColumn(_ kind: TaskColumnKind, title: String, items: [TaskItem]) -> TaskColumn {
         let sorted = items.sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
-        return TaskColumn(id: kind, title: title, count: sorted.count, items: Array(sorted.prefix(3)))
+        return TaskColumn(id: kind, title: title, count: sorted.count, items: sorted)
+    }
+
+    private func loadScheduledTasks(
+        sessions: [MimoSession],
+        context: RuntimeLoadContext,
+        messages: inout [String]
+    ) -> [TaskItem] {
+        var seenRoots = Set<String>()
+        let roots = sessions.compactMap { session -> URL? in
+            let path = session.projectPath.isEmpty ? session.directory : session.projectPath
+            guard !path.isEmpty else { return nil }
+            let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+            guard seenRoots.insert(root.path).inserted else { return nil }
+            return root
+        }
+
+        var items: [TaskItem] = []
+        for root in roots {
+            let file = root.appendingPathComponent(".mimocode/scheduled_tasks.json")
+            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+            guard let data = readBoundedRegularFile(file, maximumBytes: 1 * 1_024 * 1_024),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tasks = object["tasks"] as? [[String: Any]]
+            else {
+                if !messages.contains("MimoCode 定时任务配置无效，已忽略") {
+                    messages.append("MimoCode 定时任务配置无效，已忽略")
+                }
+                continue
+            }
+
+            let projectName = root.lastPathComponent.isEmpty ? "MimoCode" : root.lastPathComponent
+            for task in tasks {
+                guard let id = mimoString(task["id"]), !id.isEmpty,
+                      let expression = mimoString(task["cron"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !expression.isEmpty,
+                      task["prompt"] is String,
+                      let createdAt = mimoDate(task["createdAt"]),
+                      let schedule = MimoCronSchedule(expression: expression)
+                else { continue }
+
+                let recurring = mimoBool(task["recurring"]) ?? false
+                let permanent = mimoBool(task["permanent"]) ?? false
+                let lastFiredAt = mimoDate(task["lastFiredAt"])
+                if !recurring, lastFiredAt != nil { continue }
+
+                let kind = mimoString(task["kind"])?.lowercased() == "loop" ? "loop" : "cron"
+                let compactID = id.replacingOccurrences(of: "-", with: "")
+                let anchor = lastFiredAt ?? createdAt
+                let computedNextRun = schedule.nextRun(
+                    anchor: anchor,
+                    taskID: id,
+                    recurring: recurring
+                )
+                let isDue = computedNextRun.map { $0 <= context.now } ?? false
+                let isAged = recurring
+                    && !permanent
+                    && context.now.timeIntervalSince(createdAt) >= 7 * 24 * 60 * 60
+                let scheduleDetail: String
+                if isDue, isAged {
+                    scheduleDetail = schedule.summary + " · 待触发后结束"
+                } else if isDue {
+                    scheduleDetail = schedule.summary + " · 已到触发时间"
+                } else {
+                    scheduleDetail = schedule.summary
+                }
+                items.append(TaskItem(
+                    id: "mimo-schedule:\(root.path):\(id)",
+                    code: "MIMO-" + compactID.suffix(4).uppercased(),
+                    title: kind == "loop" ? "MiMoCode Loop · \(projectName)" : "MiMoCode Schedule · \(projectName)",
+                    detail: scheduleDetail,
+                    chip: kind == "loop" ? "Loop" : "Cron",
+                    updatedAt: lastFiredAt ?? createdAt,
+                    tokens: nil,
+                    kind: .scheduled,
+                    sourceKind: .mimoTask,
+                    displayState: .scheduled,
+                    stateBasis: .scheduleConfig,
+                    rawStatus: kind,
+                    nextRunAt: isDue ? nil : computedNextRun
+                ))
+            }
+        }
+        return items
     }
 
     private func makeTaskItem(session: MimoSession, tokens: Int64?, kind: TaskColumnKind) -> TaskItem {
@@ -602,27 +1251,53 @@ private final class MimoCodeLocalReader {
     }
 
     private func loadSessionTokenTotals(sqlite: URL, database: URL) -> [String: Int64] {
+        if let cachedSessionTokenTotals { return cachedSessionTokenTotals }
+        let importedMessagePredicate = importedMessageExclusionPredicate(
+            messageIDExpression: "m.id",
+            sessionExpression: "m.session_id",
+            sqlite: sqlite,
+            database: database
+        )
         let query = """
         SELECT
-          session_id AS sessionId,
-          CAST(SUM(COALESCE(json_extract(data, '$.tokens.total'), 0)) AS INTEGER) AS tokens
-        FROM message
-        WHERE json_valid(data)
-          AND json_extract(data, '$.tokens.total') IS NOT NULL
-        GROUP BY session_id;
+          m.session_id AS sessionId,
+          CAST(SUM(MAX(
+            COALESCE(json_extract(m.data, '$.tokens.total'), 0),
+            COALESCE(json_extract(m.data, '$.tokens.input'), 0)
+              + COALESCE(json_extract(m.data, '$.tokens.output'), 0)
+              + COALESCE(json_extract(m.data, '$.tokens.reasoning'), 0)
+              + COALESCE(json_extract(m.data, '$.tokens.cache.read'), 0)
+              + COALESCE(json_extract(m.data, '$.tokens.cache.write'), 0)
+          )) AS INTEGER) AS tokens
+        FROM message m
+        WHERE json_valid(m.data)
+          AND json_extract(m.data, '$.role') = 'assistant'
+          \(importedMessagePredicate)
+        GROUP BY m.session_id;
         """
-        return Dictionary(uniqueKeysWithValues: runSQLite(sqlite: sqlite, database: database, query: query).compactMap { row in
+        let totals: [String: Int64] = Dictionary(uniqueKeysWithValues: runSQLite(sqlite: sqlite, database: database, query: query).compactMap { row -> (String, Int64)? in
             guard let sessionID = mimoString(row["sessionId"]),
                   let tokens = mimoInt64(row["tokens"])
             else { return nil }
             return (sessionID, tokens)
         })
+        cachedSessionTokenTotals = totals
+        return totals
     }
 
     private func loadSessions(sqlite: URL, database: URL) -> [MimoSession] {
+        if let cachedSessions { return cachedSessions }
+        let columns = tableColumns("session", sqlite: sqlite, database: database)
+        let parentExpression = columns.contains("parent_id") ? "s.parent_id" : "NULL"
+        let importedOnlySessionPredicate = importedOnlySessionExclusionPredicate(
+            sessionExpression: "s.id",
+            sqlite: sqlite,
+            database: database
+        )
         let query = """
         SELECT
           s.id,
+          \(parentExpression) AS parentId,
           s.project_id AS projectId,
           COALESCE(NULLIF(p.worktree, ''), s.directory) AS projectPath,
           s.title,
@@ -631,13 +1306,16 @@ private final class MimoCodeLocalReader {
           s.time_archived AS archivedAt
         FROM session s
         LEFT JOIN project p ON p.id = s.project_id
+        WHERE 1 = 1
+          \(importedOnlySessionPredicate)
         ORDER BY s.time_updated DESC;
         """
-        return runSQLite(sqlite: sqlite, database: database, query: query).compactMap { object in
+        let sessions: [MimoSession] = runSQLite(sqlite: sqlite, database: database, query: query).compactMap { object -> MimoSession? in
             guard let id = mimoString(object["id"]) else { return nil }
             let rawTitle = mimoString(object["title"])?.trimmingCharacters(in: .whitespacesAndNewlines)
             return MimoSession(
                 id: id,
+                parentID: mimoString(object["parentId"]),
                 projectID: mimoString(object["projectId"]) ?? "",
                 projectPath: mimoString(object["projectPath"]) ?? "",
                 title: rawTitle.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled",
@@ -645,6 +1323,52 @@ private final class MimoCodeLocalReader {
                 updatedAt: mimoDate(object["updatedAt"]),
                 archivedAt: mimoDate(object["archivedAt"])
             )
+        }
+        cachedSessions = sessions
+        return sessions
+    }
+
+    private func makeRootSessionIDs(sessions: [MimoSession]) -> [String: String] {
+        let parents = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0.parentID) })
+        let knownIDs = Set(sessions.map(\.id))
+        var roots: [String: String] = [:]
+        for session in sessions {
+            var current = session.id
+            var visited = Set<String>()
+            while let parent = parents[current] ?? nil, !parent.isEmpty {
+                guard knownIDs.contains(parent), visited.insert(current).inserted else { break }
+                current = parent
+            }
+            roots[session.id] = current
+        }
+        return roots
+    }
+
+    private func aggregateByRoot(
+        sessionValues: [String: Int64],
+        rootSessionIDs: [String: String]
+    ) -> [String: Int64] {
+        sessionValues.reduce(into: [:]) { result, item in
+            result[rootSessionIDs[item.key] ?? item.key, default: 0] += item.value
+        }
+    }
+
+    private func aggregateByRoot(
+        sessionValues: [String: Double],
+        rootSessionIDs: [String: String]
+    ) -> [String: Double] {
+        sessionValues.reduce(into: [:]) { result, item in
+            result[rootSessionIDs[item.key] ?? item.key, default: 0] += item.value
+        }
+    }
+
+    private func aggregateDatesByRoot(
+        sessionValues: [String: Date],
+        rootSessionIDs: [String: String]
+    ) -> [String: Date] {
+        sessionValues.reduce(into: [:]) { result, item in
+            let rootID = rootSessionIDs[item.key] ?? item.key
+            result[rootID] = maxDate(result[rootID], item.value)
         }
     }
 
@@ -672,7 +1396,7 @@ private final class MimoCodeLocalReader {
 
     private func add(
         tokens: TokenBreakdown,
-        cost: Double,
+        cost: MimoCostObservation?,
         model: String,
         provider: String,
         duration: TimeInterval?,
@@ -687,6 +1411,8 @@ private final class MimoCodeLocalReader {
     private func makeModelItems(_ values: [String: MimoModelAccumulator]) -> [ModelUsageItem] {
         values.map { _, value in
             let price = modelUsageTokenPrice(for: value.model)
+            let usesRecordedCost = value.costSource == .recorded
+            let displayedCurrency = value.costCurrency ?? price.currency
             return ModelUsageItem(
                 model: value.model,
                 provider: value.provider,
@@ -695,10 +1421,10 @@ private final class MimoCodeLocalReader {
                 cachedInputTokens: value.tokens.billableCachedInputTokens,
                 outputTokens: value.tokens.outputTokens,
                 estimatedCostUSD: value.estimatedCost,
-                inputPricePerMillion: price.inputPerMillion,
-                cachedInputPricePerMillion: price.cachedInputPerMillion,
-                outputPricePerMillion: price.outputPerMillion,
-                currency: price.currency,
+                inputPricePerMillion: usesRecordedCost ? 0 : price.inputPerMillion,
+                cachedInputPricePerMillion: usesRecordedCost ? 0 : price.cachedInputPerMillion,
+                outputPricePerMillion: usesRecordedCost ? 0 : price.outputPerMillion,
+                currency: displayedCurrency,
                 endToEndTokensPerSecond: value.endToEndTokensPerSecond
             )
         }
@@ -733,7 +1459,9 @@ private final class MimoCodeLocalReader {
         calendar: Calendar,
         statistics: StatisticsContext,
         modelDailyUsage: [String: [String: PricedTokenUsage]] = [:],
-        modelNamesByID: [String: String] = [:]
+        modelNamesByID: [String: String] = [:],
+        dailyCostAvailability: [String: Bool] = [:],
+        modelDailyCostAvailability: [String: [String: Bool]] = [:]
     ) -> UsageTrend {
         var buckets: [UsageDayBucket] = []
         var cursor = calendar.startOfDay(for: trendStart)
@@ -741,11 +1469,17 @@ private final class MimoCodeLocalReader {
 
         while cursor <= end {
             let key = statistics.dayKey(for: cursor)
+            let costAvailable = dailyCostAvailability[key] ?? true
+            var usage = dailyUsage[key] ?? .zero
+            if !costAvailable {
+                usage.estimatedCostUSD = 0
+            }
             buckets.append(UsageDayBucket(
                 id: key,
                 date: cursor,
-                usage: dailyUsage[key] ?? .zero,
-                sourceQuality: .detailed
+                usage: usage,
+                sourceQuality: .detailed,
+                costAvailable: costAvailable
             ))
             guard let next = calendar.date(byAdding: .day, value: 1, to: cursor) else { break }
             cursor = next
@@ -754,18 +1488,30 @@ private final class MimoCodeLocalReader {
         var sevenDay = PricedTokenUsage.zero
         var previousSevenDayTokens: Int64 = 0
         var month = PricedTokenUsage.zero
+        var sevenDayCostAvailable = true
+        var monthCostAvailable = true
         let previousSevenDayStart = calendar.date(byAdding: .day, value: -7, to: sevenDayStart) ?? sevenDayStart
 
         for bucket in buckets {
             if bucket.date >= sevenDayStart {
-                sevenDay.add(tokens: bucket.usage.tokens, costUSD: 0)
+                sevenDayCostAvailable = sevenDayCostAvailable && bucket.costAvailable != false
+                sevenDay.add(
+                    tokens: bucket.usage.tokens,
+                    costUSD: bucket.costAvailable == false ? 0 : bucket.usage.estimatedCostUSD
+                )
             } else if bucket.date >= previousSevenDayStart {
                 previousSevenDayTokens += bucket.tokens
             }
             if bucket.date >= monthStart {
-                month.add(tokens: bucket.usage.tokens, costUSD: 0)
+                monthCostAvailable = monthCostAvailable && bucket.costAvailable != false
+                month.add(
+                    tokens: bucket.usage.tokens,
+                    costUSD: bucket.costAvailable == false ? 0 : bucket.usage.estimatedCostUSD
+                )
             }
         }
+        if !sevenDayCostAvailable { sevenDay.estimatedCostUSD = 0 }
+        if !monthCostAvailable { month.estimatedCostUSD = 0 }
 
         let peakDay = buckets
             .filter { $0.date >= sevenDayStart }
@@ -796,7 +1542,8 @@ private final class MimoCodeLocalReader {
                 trendStart: trendStart,
                 monthStart: monthStart,
                 calendar: calendar,
-                statistics: statistics
+                statistics: statistics,
+                dailyCostAvailability: modelDailyCostAvailability[modelID] ?? [:]
             )
             guard modelTrend.activeDayCount > 0 else { return nil }
             return ModelUsageTrend(
@@ -804,7 +1551,8 @@ private final class MimoCodeLocalReader {
                 model: modelNamesByID[modelID],
                 dayBuckets: modelTrend.dayBuckets,
                 summary: modelTrend.summary,
-                activeDayCount: modelTrend.activeDayCount
+                activeDayCount: modelTrend.activeDayCount,
+                sevenDayCostAvailable: modelTrend.sevenDayCostAvailable
             )
         }
         .sorted { lhs, rhs in
@@ -832,7 +1580,10 @@ private final class MimoCodeLocalReader {
             month: month,
             projectedMonthCostUSD: nil,
             activeDayCount: buckets.filter { $0.tokens > 0 }.count,
-            sourceQuality: .detailed
+            sourceQuality: .detailed,
+            costAvailable: buckets.allSatisfy { $0.costAvailable != false },
+            sevenDayCostAvailable: sevenDayCostAvailable,
+            monthCostAvailable: monthCostAvailable
         )
     }
 
@@ -865,7 +1616,8 @@ private final class MimoCodeLocalReader {
                     id: key,
                     date: date,
                     usage: isFuture ? nil : bucketByDay[key]?.usage,
-                    isFuture: isFuture
+                    isFuture: isFuture,
+                    costAvailable: isFuture ? nil : bucketByDay[key]?.costAvailable
                 )
             }
         }
@@ -909,72 +1661,164 @@ private final class MimoCodeLocalReader {
     }
 
     private func databaseURL(context: RuntimeLoadContext) -> URL? {
-        let url = context.homeDirectory.appendingPathComponent(".local/share/mimocode/mimocode.db")
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        if didResolveDatabase { return resolvedDatabase }
+        didResolveDatabase = true
+        resolvedDatabase = MimoCodeDataSourceLocator.databaseURL(context: context)
+        return resolvedDatabase
     }
 
     private func sqliteURL() -> URL? {
-        ["/usr/bin/sqlite3", "/opt/homebrew/bin/sqlite3"].lazy
-            .map(URL.init(fileURLWithPath:))
-            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        if didResolveSQLite { return resolvedSQLite }
+        didResolveSQLite = true
+        resolvedSQLite = MimoCodeDataSourceLocator.sqliteURL()
+        return resolvedSQLite
+    }
+
+    private func tableColumns(_ table: String, sqlite: URL, database: URL) -> Set<String> {
+        guard table.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else { return [] }
+        if let cached = cachedTableColumns[table] { return cached }
+        let columns = Set(runSQLite(
+            sqlite: sqlite,
+            database: database,
+            query: "PRAGMA table_info(\(table));"
+        ).compactMap { mimoString($0["name"]) })
+        cachedTableColumns[table] = columns
+        return columns
+    }
+
+    private func importedMessageExclusionPredicate(
+        messageIDExpression: String,
+        sessionExpression: String,
+        sqlite: URL,
+        database: URL
+    ) -> String {
+        var predicates: [String] = []
+        for table in ["external_import", "claude_import"] {
+            let columns = tableColumns(table, sqlite: sqlite, database: database)
+            guard columns.contains("session_id") else { continue }
+            if columns.contains("message_ids") {
+                predicates.append("""
+                NOT EXISTS (
+                  SELECT 1
+                  FROM \(table) imported
+                  WHERE imported.session_id = \(sessionExpression)
+                    AND (
+                      imported.message_ids IS NULL
+                      OR NOT json_valid(imported.message_ids)
+                      OR EXISTS (
+                        SELECT 1 FROM json_each(imported.message_ids) imported_message
+                        WHERE imported_message.value = \(messageIDExpression)
+                      )
+                    )
+                )
+                """)
+            } else {
+                predicates.append("""
+                NOT EXISTS (
+                  SELECT 1 FROM \(table) imported
+                  WHERE imported.session_id = \(sessionExpression)
+                )
+                """)
+            }
+        }
+        return predicates.map { "AND \($0)" }.joined(separator: "\n")
+    }
+
+    private func importedPartExclusionPredicate(
+        partAlias: String,
+        sqlite: URL,
+        database: URL
+    ) -> String {
+        guard tableColumns("part", sqlite: sqlite, database: database).contains("message_id") else {
+            return ""
+        }
+        return importedMessageExclusionPredicate(
+            messageIDExpression: "\(partAlias).message_id",
+            sessionExpression: "\(partAlias).session_id",
+            sqlite: sqlite,
+            database: database
+        )
+    }
+
+    private func importedOnlySessionExclusionPredicate(
+        sessionExpression: String,
+        sqlite: URL,
+        database: URL
+    ) -> String {
+        let importTables = ["external_import", "claude_import"].filter {
+            tableColumns($0, sqlite: sqlite, database: database).contains("session_id")
+        }
+        guard !importTables.isEmpty else { return "" }
+        let hasImport = importTables
+            .map { "EXISTS (SELECT 1 FROM \($0) imported WHERE imported.session_id = \(sessionExpression))" }
+            .joined(separator: " OR ")
+        let nativeMessagePredicate = importedMessageExclusionPredicate(
+            messageIDExpression: "native_message.id",
+            sessionExpression: "native_message.session_id",
+            sqlite: sqlite,
+            database: database
+        )
+        return """
+        AND (
+          NOT (\(hasImport))
+          OR EXISTS (
+            SELECT 1 FROM message native_message
+            WHERE native_message.session_id = \(sessionExpression)
+              \(nativeMessagePredicate)
+          )
+        )
+        """
     }
 
     private func runSQLite(sqlite: URL, database: URL, query: String) -> [[String: Any]] {
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = sqlite
-        process.arguments = ["-json", database.path, query]
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return []
-        }
-        guard let data = readBoundedProcessOutput(
-            output.fileHandleForReading,
-            process: process,
-            maximumBytes: 32 * 1_024 * 1_024
+        guard let result = MimoCodeProcessRunner.run(
+            executable: sqlite,
+            arguments: ["-readonly", "-json", "-cmd", ".timeout 1000", database.path, query],
+            maximumOutputBytes: 32 * 1_024 * 1_024,
+            timeout: 5
         ) else {
+            recordSQLiteFailure("MimoCode 本机数据库读取失败")
             return []
         }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0,
-              let objects = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-        else { return [] }
+        if result.timedOut {
+            recordSQLiteFailure("MimoCode 本机数据库读取超时，已保留上次成功数据")
+            return []
+        }
+        if result.outputExceededLimit {
+            recordSQLiteFailure("MimoCode 本机数据量超出单次读取上限")
+            return []
+        }
+        guard result.terminationStatus == 0 else {
+            let errorText = String(data: result.errorOutput, encoding: .utf8)?.lowercased() ?? ""
+            if errorText.contains("locked") || errorText.contains("busy") {
+                recordSQLiteFailure("MimoCode 数据库正忙，已保留上次成功数据")
+            } else if errorText.contains("no such table") || errorText.contains("no such column") {
+                recordSQLiteFailure("MimoCode 数据库结构暂不兼容，部分本机数据不可用")
+            } else {
+                recordSQLiteFailure("MimoCode 本机数据库读取失败")
+            }
+            return []
+        }
+        guard !result.output.isEmpty else { return [] }
+        guard let objects = try? JSONSerialization.jsonObject(with: result.output) as? [[String: Any]] else {
+            recordSQLiteFailure("MimoCode 本机数据库返回了无法识别的数据")
+            return []
+        }
         return objects
     }
 
-    private func readBoundedProcessOutput(
-        _ handle: FileHandle,
-        process: Process,
-        maximumBytes: Int
-    ) -> Data? {
-        defer { try? handle.close() }
-        var result = Data()
-        while true {
-            let chunk: Data
-            do {
-                guard let next = try handle.read(upToCount: 64 * 1_024),
-                      !next.isEmpty else { break }
-                chunk = next
-            } catch {
-                if process.isRunning { process.terminate() }
-                return nil
-            }
-            guard chunk.count <= maximumBytes,
-                  result.count <= maximumBytes - chunk.count else {
-                if process.isRunning { process.terminate() }
-                return nil
-            }
-            result.append(chunk)
+    private func recordSQLiteFailure(_ message: String) {
+        queryFailureCount += 1
+        if !sqliteDiagnostics.contains(message) {
+            sqliteDiagnostics.append(message)
         }
-        return result
     }
+
 }
 
 private struct MimoSession {
     let id: String
+    let parentID: String?
     let projectID: String
     let projectPath: String
     let title: String
@@ -988,11 +1832,25 @@ private struct MimoProjectAccumulator {
     let name: String
     let fullPath: String
     var tokens: Int64 = 0
+    var recordedCostUSD: Double = 0
+    var hasRecordedCost = false
+    var costComplete = true
     var sessionIDs = Set<String>()
     var lastActiveAt: Date?
 
-    mutating func add(sessionID: String, tokens addedTokens: Int64, lastActiveAt date: Date?) {
+    mutating func add(
+        sessionID: String,
+        tokens addedTokens: Int64,
+        recordedCostUSD addedCost: Double?,
+        lastActiveAt date: Date?
+    ) {
         tokens += addedTokens
+        if let addedCost {
+            recordedCostUSD += max(0, addedCost)
+            hasRecordedCost = true
+        } else {
+            costComplete = false
+        }
         sessionIDs.insert(sessionID)
         lastActiveAt = maxDate(lastActiveAt, date)
     }
@@ -1003,7 +1861,7 @@ private struct MimoProjectAccumulator {
             name: name,
             fullPath: fullPath,
             tokens: tokens,
-            estimatedCostUSD: nil,
+            estimatedCostUSD: hasRecordedCost && costComplete ? recordedCostUSD : nil,
             threadCount: sessionIDs.count,
             lastActiveAt: lastActiveAt,
             sourceQuality: .detailed
@@ -1015,10 +1873,23 @@ private struct MimoToolAccumulator {
     let name: String
     var callCount: Int = 0
     var estimatedTokens: Int64 = 0
+    var recordedCostUSD: Double = 0
+    var hasRecordedCost = false
+    var costComplete = true
 
-    mutating func add(callCount addedCalls: Int, estimatedTokens addedTokens: Int64) {
+    mutating func add(
+        callCount addedCalls: Int,
+        estimatedTokens addedTokens: Int64,
+        recordedCostUSD addedCost: Double?
+    ) {
         callCount += addedCalls
         estimatedTokens += addedTokens
+        if let addedCost {
+            recordedCostUSD += max(0, addedCost)
+            hasRecordedCost = true
+        } else {
+            costComplete = false
+        }
     }
 
     func makeUsage() -> ToolUsage {
@@ -1028,7 +1899,7 @@ private struct MimoToolAccumulator {
             category: toolCategory(for: name),
             callCount: callCount,
             estimatedTokens: estimatedTokens > 0 ? estimatedTokens : nil,
-            estimatedCostUSD: nil
+            estimatedCostUSD: hasRecordedCost && costComplete ? recordedCostUSD : nil
         )
     }
 }
@@ -1047,7 +1918,10 @@ private struct MimoSkillAccumulator {
     }
 
     func makeUsage() -> SkillUsage {
-        let data = path.isEmpty ? nil : try? Data(contentsOf: URL(fileURLWithPath: path))
+        let data = path.isEmpty ? nil : readBoundedRegularFile(
+            URL(fileURLWithPath: path),
+            maximumBytes: 4 * 1_024 * 1_024
+        )
         let text = data.map { String(data: $0, encoding: .utf8) ?? String(decoding: $0, as: UTF8.self) }
         return SkillUsage(
             id: path.isEmpty ? name : path,
@@ -1069,13 +1943,34 @@ private struct MimoModelAccumulator {
     var tokens = TokenBreakdown.zero
     var generatedTokens: Int64 = 0
     var durationSeconds: TimeInterval = 0
-    var estimatedCost: Double = 0
+    var estimatedCost: Double?
+    var costCurrency: ModelTokenCurrency?
+    var costSource: MimoCostSource?
+    var costIsAmbiguous = false
 
-    mutating func add(_ value: TokenBreakdown, cost: Double, duration: TimeInterval?) {
+    mutating func add(_ value: TokenBreakdown, cost: MimoCostObservation?, duration: TimeInterval?) {
         tokens.add(value)
-        estimatedCost += cost
+        if cost == nil {
+            estimatedCost = nil
+            costCurrency = nil
+            costSource = nil
+            costIsAmbiguous = true
+        }
+        if let cost, !costIsAmbiguous {
+            if let costCurrency, let costSource,
+               costCurrency != cost.currency || costSource != cost.source {
+                estimatedCost = nil
+                self.costCurrency = nil
+                self.costSource = nil
+                costIsAmbiguous = true
+            } else {
+                estimatedCost = (estimatedCost ?? 0) + max(0, cost.amount)
+                costCurrency = cost.currency
+                costSource = cost.source
+            }
+        }
         guard let duration, duration > 0 else { return }
-        generatedTokens += max(value.outputTokens + value.reasoningOutputTokens, 0)
+        generatedTokens += max(value.outputTokens, 0)
         durationSeconds += duration
     }
 
@@ -1083,6 +1978,34 @@ private struct MimoModelAccumulator {
         guard durationSeconds > 0, generatedTokens > 0 else { return nil }
         return Double(generatedTokens) / durationSeconds
     }
+}
+
+private struct MimoCostCoverage {
+    private(set) var tokenEventCount = 0
+    private(set) var recordedCostEventCount = 0
+
+    mutating func record(hasRecordedCost: Bool) {
+        tokenEventCount += 1
+        if hasRecordedCost {
+            recordedCostEventCount += 1
+        }
+    }
+
+    // No token activity is a complete zero-cost interval, not missing data.
+    var isComplete: Bool {
+        tokenEventCount == recordedCostEventCount
+    }
+}
+
+private enum MimoCostSource: Equatable {
+    case recorded
+    case reference
+}
+
+private struct MimoCostObservation {
+    let amount: Double
+    let currency: ModelTokenCurrency
+    let source: MimoCostSource
 }
 
 private func mimoTaskKind(_ status: String) -> TaskColumnKind {
@@ -1153,6 +2076,7 @@ private func mimoTaskRuntimeState(_ displayState: TaskDisplayState) -> TaskRunti
 }
 
 private func mimoString(_ value: Any?) -> String? {
+    if value is NSNull { return nil }
     if let value = value as? String { return value }
     if let value { return String(describing: value) }
     return nil
@@ -1164,6 +2088,42 @@ private func mimoInt64(_ value: Any?) -> Int64? {
     if let value = value as? Double { return Int64(value) }
     if let value = value as? NSNumber { return value.int64Value }
     if let value = value as? String { return Int64(value) }
+    return nil
+}
+
+private func mimoDouble(_ value: Any?) -> Double? {
+    if let value = value as? Double { return value.isFinite ? value : nil }
+    if let value = value as? Int { return Double(value) }
+    if let value = value as? Int64 { return Double(value) }
+    if let value = value as? NSNumber {
+        let result = value.doubleValue
+        return result.isFinite ? result : nil
+    }
+    if let value = value as? String, let result = Double(value), result.isFinite { return result }
+    return nil
+}
+
+private func mimoNonnegativeSum(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+    let left = max(lhs, 0)
+    let right = max(rhs, 0)
+    guard left <= Int64.max - right else { return Int64.max }
+    return left + right
+}
+
+private func mimoTokenCount(_ value: Any?) -> Int64 {
+    min(max(mimoInt64(value) ?? 0, 0), 1_000_000_000_000)
+}
+
+private func mimoBool(_ value: Any?) -> Bool? {
+    if let value = value as? Bool { return value }
+    if let value = value as? NSNumber { return value.boolValue }
+    if let value = value as? String {
+        switch value.lowercased() {
+        case "true", "1": return true
+        case "false", "0": return false
+        default: return nil
+        }
+    }
     return nil
 }
 
@@ -1182,6 +2142,19 @@ private func mimoModelName(_ value: String?) -> String {
 private func mimoProviderName(_ value: String?, model: String) -> String {
     let raw = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     return raw.isEmpty ? modelProviderName(for: model) : raw
+}
+
+private func estimatedMimoReferenceCost(
+    tokens: TokenBreakdown,
+    price: ModelTokenPrice
+) -> Double? {
+    guard price.inputPerMillion > 0 || price.cachedInputPerMillion > 0 || price.outputPerMillion > 0 else {
+        return nil
+    }
+    let uncachedInput = Double(tokens.uncachedInputTokens) / 1_000_000 * price.inputPerMillion
+    let cachedInput = Double(tokens.billableCachedInputTokens) / 1_000_000 * price.cachedInputPerMillion
+    let output = Double(max(tokens.outputTokens, 0)) / 1_000_000 * price.outputPerMillion
+    return uncachedInput + cachedInput + output
 }
 
 private func maxDate(_ lhs: Date?, _ rhs: Date?) -> Date? {

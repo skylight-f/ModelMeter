@@ -88,7 +88,8 @@ enum ModelUsageAreaSeriesBuilder {
         build(
             modelTrends: trend.modelTrends ?? [],
             dateBuckets: trend.dayBuckets,
-            sourceQuality: trend.sourceQuality
+            sourceQuality: trend.sourceQuality,
+            costAvailable: resolvedCostAvailability(from: trend, dateBuckets: trend.dayBuckets)
         )
     }
 
@@ -97,8 +98,21 @@ enum ModelUsageAreaSeriesBuilder {
         return build(
             modelTrends: trend.modelTrends ?? [],
             dateBuckets: visibleBuckets,
-            sourceQuality: trend.sourceQuality
+            sourceQuality: trend.sourceQuality,
+            costAvailable: resolvedCostAvailability(from: trend, dateBuckets: visibleBuckets)
         )
+    }
+
+    static func resolvedCostAvailability(
+        from trend: UsageTrend,
+        dateBuckets: [UsageDayBucket]
+    ) -> Bool {
+        guard trend.sourceQuality == .detailed else { return false }
+        let explicitCoverage = dateBuckets.compactMap(\.costAvailable)
+        if !explicitCoverage.isEmpty {
+            return explicitCoverage.allSatisfy { $0 }
+        }
+        return trend.costAvailable
     }
 
     static func dateBuckets(
@@ -116,9 +130,15 @@ enum ModelUsageAreaSeriesBuilder {
     static func build(
         modelTrends: [ModelUsageTrend],
         dateBuckets: [UsageDayBucket],
-        sourceQuality: UsageSourceQuality
+        sourceQuality: UsageSourceQuality,
+        costAvailable: Bool? = nil
     ) -> [ModelUsageAreaSeries] {
         guard !dateBuckets.isEmpty else { return [] }
+        let explicitCoverage = dateBuckets.compactMap(\.costAvailable)
+        let bucketsHaveCompleteCost = explicitCoverage.isEmpty || explicitCoverage.allSatisfy { $0 }
+        let resolvedCostAvailability = (costAvailable ?? true)
+            && bucketsHaveCompleteCost
+            && sourceQuality == .detailed
 
         let visibleDateIDs = Set(dateBuckets.map(\.id))
         let recentDateIDs = Set(dateBuckets.suffix(7).map(\.id))
@@ -144,6 +164,7 @@ enum ModelUsageAreaSeriesBuilder {
                 from: [$0],
                 dateBuckets: dateBuckets,
                 sourceQuality: sourceQuality,
+                costAvailable: resolvedCostAvailability,
                 isAggregate: false,
                 id: $0.id,
                 model: $0.model
@@ -156,6 +177,7 @@ enum ModelUsageAreaSeriesBuilder {
                     from: remainder,
                     dateBuckets: dateBuckets,
                     sourceQuality: sourceQuality,
+                    costAvailable: resolvedCostAvailability,
                     isAggregate: true,
                     id: otherModelID,
                     model: nil
@@ -194,6 +216,7 @@ enum ModelUsageAreaSeriesBuilder {
         from trends: [ModelUsageTrend],
         dateBuckets: [UsageDayBucket],
         sourceQuality: UsageSourceQuality,
+        costAvailable: Bool,
         isAggregate: Bool,
         id: String,
         model: String?
@@ -202,11 +225,14 @@ enum ModelUsageAreaSeriesBuilder {
             for bucket in trend.dayBuckets {
                 var usage = result[bucket.id]?.usage ?? .zero
                 usage.add(tokens: bucket.usage.tokens, costUSD: bucket.usage.estimatedCostUSD)
+                let costAvailable = (result[bucket.id]?.costAvailable ?? true)
+                    && (bucket.costAvailable ?? true)
                 result[bucket.id] = UsageDayBucket(
                     id: bucket.id,
                     date: bucket.date,
                     usage: usage,
-                    sourceQuality: sourceQuality
+                    sourceQuality: sourceQuality,
+                    costAvailable: costAvailable
                 )
             }
         }
@@ -216,7 +242,8 @@ enum ModelUsageAreaSeriesBuilder {
                 id: reference.id,
                 date: reference.date,
                 usage: .zero,
-                sourceQuality: sourceQuality
+                sourceQuality: sourceQuality,
+                costAvailable: reference.costAvailable
             )
         }
 
@@ -227,7 +254,7 @@ enum ModelUsageAreaSeriesBuilder {
             dayBuckets: buckets,
             activeDayCount: buckets.filter { $0.tokens > 0 }.count,
             sourceQuality: sourceQuality,
-            costAvailable: sourceQuality == .detailed
+            costAvailable: costAvailable
         )
     }
 }
@@ -444,6 +471,50 @@ enum ModelUsageTrendSelfTest {
             sourceQuality: .approximate
         )
         expect(approximate.first?.costAvailable == false, "approximate series should disable cost mode")
+
+        let incompleteCostTrend = UsageTrend(
+            dayBuckets: overallBuckets,
+            heatmapWeeks: [],
+            heatmapThresholds: [],
+            summary: summary(for: overallBuckets),
+            modelTrends: Array(tenModels.prefix(1)),
+            month: aggregateUsage(overallBuckets),
+            projectedMonthCostUSD: nil,
+            activeDayCount: overallBuckets.count,
+            sourceQuality: .detailed,
+            costAvailable: false
+        )
+        expect(
+            ModelUsageAreaSeriesBuilder.build(from: incompleteCostTrend).allSatisfy { !$0.costAvailable },
+            "detailed trends with incomplete cost coverage should keep cost mode disabled"
+        )
+
+        let oneOldIncompleteDay = overallBuckets.enumerated().map { index, bucket in
+            UsageDayBucket(
+                id: bucket.id,
+                date: bucket.date,
+                usage: bucket.usage,
+                sourceQuality: bucket.sourceQuality,
+                costAvailable: index != 0
+            )
+        }
+        let periodAwareCostTrend = UsageTrend(
+            dayBuckets: oneOldIncompleteDay,
+            heatmapWeeks: [],
+            heatmapThresholds: [],
+            summary: summary(for: oneOldIncompleteDay),
+            modelTrends: Array(tenModels.prefix(1)),
+            month: aggregateUsage(oneOldIncompleteDay),
+            projectedMonthCostUSD: nil,
+            activeDayCount: oneOldIncompleteDay.count,
+            sourceQuality: .detailed,
+            costAvailable: false
+        )
+        expect(
+            ModelUsageAreaSeriesBuilder.build(from: periodAwareCostTrend, window: .thirtyDays)
+                .allSatisfy(\.costAvailable),
+            "an incomplete day outside the visible window should not disable recent cost mode"
+        )
 
         let unsupportedTrend = UsageTrend(
             dayBuckets: overallBuckets,

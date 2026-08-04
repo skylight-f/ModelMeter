@@ -8,7 +8,7 @@ This app is distributed outside the Mac App Store as a downloadable DMG.
 - Apple Silicon Macs with the `arm64` DMG.
 - Intel Macs with the `x86_64` DMG.
 - `make release` builds the current host architecture by default. Use the explicit architecture targets below when preparing GitHub Release artifacts.
-- A local Codex installation and a signed-in Codex account are required for account quota data.
+- A local Codex installation and a signed-in Codex account are required for Codex account quota data. Optional MimoCode local statistics do not provide an authoritative quota or billing view.
 
 ## Local unsigned DMG
 
@@ -137,5 +137,8 @@ The app does not bundle Codex. It reads:
 - `codex app-server` from the local Codex installation.
 - `~/.codex/state_5.sqlite` for local token and thread statistics.
 - `~/.codex/automations/**/automation.toml` for enabled automation tasks.
+- When MimoCode support is used, the local MimoCode database (by default `~/.local/share/mimocode/mimocode.db`) through a system `sqlite3`, explicitly referenced local `SKILL.md` files for static size/token estimates, and valid `.mimocode/scheduled_tasks.json` files under recognized projects.
 
-If Codex changes its app-server API or local SQLite schema, the widget should fail into a partial-data mode instead of blocking launch.
+MimoCode access is limited to structured usage, model/provider and `message.data.cost` fields, tool/Skill identity, session/project/task metadata, and the minimum non-prompt metadata from valid scheduled-task files. It does not make local MimoCode data authoritative: only non-zero upstream USD estimates are treated as known because zero can also mean missing pricing metadata; upstream and per-currency fallback estimates remain reference values rather than a bill, incomplete aggregate coverage remains unavailable, quota remains unavailable, and scheduling or next-run times are not inferred when the local records do not provide a verifiable source. Prompt and response bodies, general tool arguments, tool output, raw logs, and account secrets are outside the integration scope.
+
+If Codex changes its app-server API or local SQLite schema, or MimoCode changes its local database schema, the widget should fail into a partial-data mode instead of blocking launch.

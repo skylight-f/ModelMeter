@@ -34,7 +34,7 @@ else
 CODESIGN_FLAGS := --force --deep --options runtime --timestamp --sign "$(SIGN_IDENTITY)" $(CODESIGN_EXTRA_FLAGS)
 endif
 
-.PHONY: build run probe test-rate-limits test-statistics-time-zone test-model-usage test-token-counter test-model-usage-trend test-app-server-pipe test-task-runtime test-leadership-model test-leadership-assets test-claude-skill-paths test-codex-session-link test-performance-monitor test-phase-one-gate test-particle-animation test-palettes test-macos-compatibility memory-risk-check phase-one-check phase-one-soak install dmg dmg-arm64 dmg-intel checksum checksum-arm64 checksum-intel release release-arm64 release-intel release-all release-package release-check notarize verify clean clean-dist
+.PHONY: build run probe test-rate-limits test-statistics-time-zone test-model-usage test-mimocode-provider test-token-counter test-model-usage-trend test-app-server-pipe test-task-runtime test-leadership-model test-leadership-assets test-claude-skill-paths test-codex-session-link test-performance-monitor test-phase-one-gate test-particle-animation test-palettes test-macos-compatibility memory-risk-check phase-one-check phase-one-soak install dmg dmg-arm64 dmg-intel checksum checksum-arm64 checksum-intel release release-arm64 release-intel release-all release-package release-check notarize verify clean clean-dist
 
 build: test-leadership-assets
 	rm -rf "$(APP_DIR)"
@@ -69,6 +69,9 @@ test-statistics-time-zone:
 
 test-model-usage:
 	./scripts/test-model-usage.sh
+
+test-mimocode-provider: build
+	"$(MACOS_DIR)/$(EXECUTABLE_NAME)" --self-test-mimocode-provider
 
 test-token-counter: build
 	"$(MACOS_DIR)/$(EXECUTABLE_NAME)" --self-test-token-counter

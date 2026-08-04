@@ -155,6 +155,10 @@ struct UsageDayBucket: Identifiable, Equatable, Codable {
     let date: Date
     let usage: PricedTokenUsage
     let sourceQuality: UsageSourceQuality
+    // `nil` preserves compatibility with snapshots written before cost
+    // coverage was tracked. Providers that can observe missing cost values
+    // set this explicitly per day.
+    var costAvailable: Bool? = nil
 
     var tokens: Int64 {
         usage.tokens.visibleTotalTokens
@@ -166,6 +170,7 @@ struct UsageHeatmapDay: Identifiable, Equatable, Codable {
     let date: Date
     let usage: PricedTokenUsage?
     let isFuture: Bool
+    var costAvailable: Bool? = nil
 
     var tokens: Int64 {
         usage?.tokens.visibleTotalTokens ?? 0
@@ -186,6 +191,7 @@ struct ModelUsageTrend: Identifiable, Equatable, Codable {
     let dayBuckets: [UsageDayBucket]
     let summary: UsageTrendSummary
     let activeDayCount: Int
+    var sevenDayCostAvailable: Bool? = nil
 }
 
 struct UsageTrend: Equatable, Codable {
@@ -200,6 +206,27 @@ struct UsageTrend: Equatable, Codable {
     let projectedMonthCostUSD: Double?
     let activeDayCount: Int
     let sourceQuality: UsageSourceQuality
+    var costAvailable: Bool = true
+    var sevenDayCostAvailable: Bool? = nil
+    var monthCostAvailable: Bool? = nil
+}
+
+struct DetailedUsageCostAvailability: Equatable, Codable {
+    let today: Bool
+    let twentyFourHour: Bool
+    let sevenDay: Bool
+    let month: Bool
+    let thirtyDay: Bool
+    let lifetime: Bool
+
+    static let allAvailable = DetailedUsageCostAvailability(
+        today: true,
+        twentyFourHour: true,
+        sevenDay: true,
+        month: true,
+        thirtyDay: true,
+        lifetime: true
+    )
 }
 
 struct DetailedUsage: Equatable, Codable {
@@ -211,6 +238,13 @@ struct DetailedUsage: Equatable, Codable {
     let lifetime: PricedTokenUsage
     let parsedFileCount: Int
     let tokenEventCount: Int
+    // Optional so older cached snapshots decode as having the historical
+    // all-costs-available behavior.
+    var costAvailability: DetailedUsageCostAvailability? = nil
+
+    var resolvedCostAvailability: DetailedUsageCostAvailability {
+        costAvailability ?? .allAvailable
+    }
 }
 
 struct ModelUsageItem: Identifiable, Equatable, Codable {
@@ -885,13 +919,15 @@ final class UsageStore: ObservableObject {
         refreshGeneration &+= 1
         let generation = refreshGeneration
         let preference = statisticsPreference
+        let scopes = visibleRuntimeScopes
         isRefreshing = true
         let performanceSpan = PerformanceMonitor.shared.begin(.fullRefresh)
 
         DispatchQueue.global(qos: .utility).async {
             let multiSnapshot = MultiRuntimeUsageReader().load(
                 statisticsPreference: preference,
-                generation: generation
+                generation: generation,
+                scopes: scopes
             )
             DispatchQueue.main.async {
                 if generation == self.refreshGeneration,
@@ -1056,9 +1092,14 @@ final class UsageStore: ObservableObject {
     }
 
     func updateVisibleRuntimeScopes(_ scopes: [RuntimeScope]) {
-        visibleRuntimeScopes = scopes.isEmpty ? RuntimeScope.allCases : scopes
+        let nextScopes = scopes.isEmpty ? RuntimeScope.allCases : scopes
+        let scopesChanged = nextScopes != visibleRuntimeScopes
+        visibleRuntimeScopes = nextScopes
         if !visibleRuntimeScopes.contains(selectedRuntimeScope) {
             selectRuntime(visibleRuntimeScopes.first ?? selectedRuntimeScope)
+        }
+        if hasStarted, scopesChanged {
+            refresh(queueIfBusy: true)
         }
     }
 
@@ -4565,6 +4606,7 @@ struct UsageWidgetView: View {
 
     private var usageOverviewSection: some View {
         let showsQuotaOverview = store.selectedRuntimeScope != .mimoCode
+        let costAvailability = snapshot.local?.detailedUsage?.resolvedCostAvailability ?? .allAvailable
         return HStack(alignment: .top, spacing: 14) {
             LeadershipCommandRadiusButton(
                 snapshot: store.multiRuntimeSnapshot.leadership,
@@ -4610,7 +4652,8 @@ struct UsageWidgetView: View {
                         language: language,
                         estimatedCostText: overviewCostText(
                             usage: snapshot.local?.detailedUsage?.today,
-                            modelItems: snapshot.local?.modelUsage.today ?? []
+                            modelItems: snapshot.local?.modelUsage.today ?? [],
+                            costAvailable: costAvailability.today
                         )
                     )
                     DetailedTokenMetricCard(
@@ -4621,7 +4664,8 @@ struct UsageWidgetView: View {
                         language: language,
                         estimatedCostText: overviewCostText(
                             usage: snapshot.local?.detailedUsage?.sevenDay,
-                            modelItems: snapshot.local?.modelUsage.sevenDay ?? []
+                            modelItems: snapshot.local?.modelUsage.sevenDay ?? [],
+                            costAvailable: costAvailability.sevenDay
                         )
                     )
                     DetailedTokenMetricCard(
@@ -4632,7 +4676,8 @@ struct UsageWidgetView: View {
                         language: language,
                         estimatedCostText: overviewCostText(
                             usage: snapshot.local?.detailedUsage?.month,
-                            modelItems: snapshot.local?.modelUsage.month ?? []
+                            modelItems: snapshot.local?.modelUsage.month ?? [],
+                            costAvailable: costAvailability.month
                         )
                     )
                     DetailedTokenMetricCard(
@@ -4643,14 +4688,15 @@ struct UsageWidgetView: View {
                         language: language,
                         estimatedCostText: overviewCostText(
                             usage: snapshot.local?.detailedUsage?.lifetime,
-                            modelItems: snapshot.local?.modelUsage.lifetime ?? []
+                            modelItems: snapshot.local?.modelUsage.lifetime ?? [],
+                            costAvailable: costAvailability.lifetime
                         )
                     )
                 }
 
                 WoolProgressCard(
                     usage: snapshot.local?.detailedUsage?.month,
-                    comparisonAvailable: store.selectedRuntimeScope != .mimoCode,
+                    comparisonAvailable: store.selectedRuntimeScope != .mimoCode && costAvailability.month,
                     language: language
                 )
             }
@@ -4661,7 +4707,12 @@ struct UsageWidgetView: View {
         .sectionBackground()
     }
 
-    private func overviewCostText(usage: PricedTokenUsage?, modelItems: [ModelUsageItem]) -> String {
+    private func overviewCostText(
+        usage: PricedTokenUsage?,
+        modelItems: [ModelUsageItem],
+        costAvailable: Bool
+    ) -> String {
+        guard costAvailable else { return "--" }
         if store.selectedRuntimeScope == .mimoCode {
             return formatModelUsageCostSummary(modelItems)
         }
@@ -5235,11 +5286,14 @@ struct SettingsPanelView: View {
 
                 settingsSection(
                     title: "Runtime",
-                    detail: language.text("展示范围", "Display")
+                    detail: language.text("启用范围", "Enabled scope")
                 ) {
                     SettingsPickerRow(
-                        title: language.text("展示 Runtime", "Visible runtimes"),
-                        detail: language.text("主窗口和菜单栏浮窗中的 Runtime 范围", "Runtime scope in the main window and menu popover")
+                        title: language.text("启用 Runtime", "Enabled runtimes"),
+                        detail: language.text(
+                            "决定本机读取、合计统计、AI Leadership 与界面范围",
+                            "Controls local reads, aggregate statistics, AI Leadership, and UI scope"
+                        )
                     ) {
                         SettingsRuntimeMultiSelectControl(
                             selectedScopes: settings.visibleRuntimeScopes,
@@ -5248,7 +5302,7 @@ struct SettingsPanelView: View {
                             settings.setRuntime(scope, visible: !settings.isRuntimeVisible(scope))
                         }
                         .help(runtimeSelectionHelp)
-                        .accessibilityLabel(language.text("展示 Runtime", "Visible runtimes"))
+                        .accessibilityLabel(language.text("启用 Runtime", "Enabled runtimes"))
                         .accessibilityValue(
                             settings.visibleRuntimeScopes
                                 .map(\.displayName)
@@ -5486,8 +5540,8 @@ struct SettingsPanelView: View {
 
     private var runtimeSelectionHelp: String {
         language.text(
-            "点击切换展示范围；至少需要保留一个 Runtime",
-            "Click to change visibility; at least one runtime must stay visible"
+            "关闭后停止读取该 Runtime，并从合计与 AI Leadership 中移除；至少保留一个",
+            "Disabled runtimes are not read and are excluded from totals and AI Leadership; keep at least one enabled"
         )
     }
 }
@@ -7831,6 +7885,15 @@ private struct ModelUsageRow: View {
         return "\(symbol)\(String(format: "%.2f", item.inputPricePerMillion))/\(symbol)\(String(format: "%.2f", item.cachedInputPricePerMillion))/\(symbol)\(String(format: "%.2f", item.outputPricePerMillion))"
     }
 
+    private var costBasisText: String {
+        if item.estimatedCostUSD == nil {
+            return language.text("费用不可用", "cost unavailable")
+        }
+        return hasPriceData
+            ? language.text("按本机参考价估算", "estimated from local reference prices")
+            : language.text("采用 Runtime 上游估算", "using the runtime-provided estimate")
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
@@ -7881,8 +7944,8 @@ private struct ModelUsageRow: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .help(language.text(
-            "\(item.provider) \(item.model)：总计 \(formatTokens(item.tokens))，缓存命中 \(Int(cacheHitRate))%",
-            "\(item.provider) \(item.model): total \(formatTokens(item.tokens)), cache hit \(Int(cacheHitRate))%"
+            "\(item.provider) \(item.model)：总计 \(formatTokens(item.tokens))，缓存命中 \(Int(cacheHitRate))%，\(costBasisText)",
+            "\(item.provider) \(item.model): total \(formatTokens(item.tokens)), cache hit \(Int(cacheHitRate))%, \(costBasisText)"
         ))
     }
 
@@ -8443,7 +8506,8 @@ private func usageTooltipPayload(
     usage: PricedTokenUsage?,
     runtimeScope: RuntimeScope,
     sourceQuality: UsageSourceQuality,
-    language: WidgetLanguage
+    language: WidgetLanguage,
+    costAvailable: Bool = true
 ) -> ChartTooltipPayload {
     let title = fullDateText(date, language: language)
     guard let usage, usage.tokens.visibleTotalTokens > 0 else {
@@ -8491,7 +8555,7 @@ private func usageTooltipPayload(
         ))
     }
 
-    if usage.estimatedCostUSD > 0 {
+    if costAvailable, usage.estimatedCostUSD > 0 {
         rows.append(ChartTooltipRow(
             id: "cost",
             label: language.text("估算", "Est."),
@@ -8780,7 +8844,8 @@ struct SevenDayLineChart: View {
             usage: bucket.usage,
             runtimeScope: runtimeScope,
             sourceQuality: bucket.sourceQuality,
-            language: language
+            language: language,
+            costAvailable: bucket.costAvailable ?? true
         )
     }
 }
@@ -8806,7 +8871,8 @@ struct ModelUsageAreaChartCard: View {
     }
 
     private var costAvailable: Bool {
-        trend.sourceQuality == .detailed && trend.dayBuckets.contains { bucket in
+        ModelUsageAreaSeriesBuilder.resolvedCostAvailability(from: trend, dateBuckets: totalBuckets)
+            && totalBuckets.contains { bucket in
             bucket.tokens > 0 && bucket.usage.estimatedCostUSD > 0
         }
     }
@@ -9672,7 +9738,9 @@ struct UsageHeatmapView: View {
         guard let usage = cell.usage, usage.tokens.visibleTotalTokens > 0 else {
             return language.text("\(date) 无本地 token 记录", "No local token records on \(date)")
         }
-        let cost = usage.estimatedCostUSD > 0 ? " · \(language.text("估算", "est.")) \(formatUSD(usage.estimatedCostUSD))" : ""
+        let cost = cell.costAvailable != false && usage.estimatedCostUSD > 0
+            ? " · \(language.text("估算", "est.")) \(formatUSD(usage.estimatedCostUSD))"
+            : ""
         return "\(date) · \(formatTokens(usage.tokens.visibleTotalTokens)) tokens\(cost)"
     }
 
@@ -9682,7 +9750,8 @@ struct UsageHeatmapView: View {
             usage: cell.usage,
             runtimeScope: runtimeScope,
             sourceQuality: trend.sourceQuality,
-            language: language
+            language: language,
+            costAvailable: cell.costAvailable ?? true
         )
     }
 }
@@ -11535,6 +11604,12 @@ private func localizedTaskStateBasis(_ item: TaskItem, language: WidgetLanguage)
             "Basis: the local Codex session was archived today; this does not imply success."
         )
     case .scheduleConfig:
+        if item.sourceKind == .mimoTask {
+            return language.text(
+                "依据：项目内有效的 MimoCode 定时任务配置；不展示或持久化提示词正文。",
+                "Basis: a valid project-local MimoCode schedule; prompt bodies are neither displayed nor persisted."
+            )
+        }
         return language.text(
             "依据：本机已启用的 automation 配置。",
             "Basis: an enabled local automation configuration."
@@ -12657,6 +12732,10 @@ struct codexUMain {
 
         if CommandLine.arguments.contains("--self-test-model-usage") {
             exit(ModelUsageSelfTest.run() ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--self-test-mimocode-provider") {
+            exit(MimoCodeRuntimeProviderSelfTest.run() ? 0 : 1)
         }
 
         if CommandLine.arguments.contains("--self-test-token-counter") {

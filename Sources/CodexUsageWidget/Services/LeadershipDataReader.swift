@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 final class LeadershipDataReader {
@@ -7,9 +6,11 @@ final class LeadershipDataReader {
     private let maximumCacheEntries = 2_048
     private let maximumCacheBytes: Int64 = 64 * 1_024 * 1_024
     private let maximumSQLiteOutputBytes = 32 * 1_024 * 1_024
-    private let maximumSQLiteReadChunkBytes = 64 * 1_024
 
-    func load(context: RuntimeLoadContext) -> LeadershipDashboardSnapshot {
+    func load(
+        context: RuntimeLoadContext,
+        runtimeScopes: Set<RuntimeScope> = Set(RuntimeScope.allCases)
+    ) -> LeadershipDashboardSnapshot {
         let earliestDay = context.statistics.calendar.date(
             byAdding: .day,
             value: -34,
@@ -20,36 +21,48 @@ final class LeadershipDataReader {
         var liveCacheKeys = Set<String>()
         var cacheChanged = false
 
-        for metadata in codexSourceMetadata(context: context, earliestDate: earliestDay) {
-            let url = URL(fileURLWithPath: metadata.rolloutPath)
-            guard let fingerprint = fingerprint(url) else { continue }
-            let key = stableHash("codex:\(metadata.rolloutPath)")
-            liveCacheKeys.insert(key)
-            if let entry = cache.entries[key], entry.matches(fingerprint) {
-                parsedSources.append(entry.source)
-                continue
+        if runtimeScopes.contains(.codex) {
+            for metadata in codexSourceMetadata(context: context, earliestDate: earliestDay) {
+                let url = URL(fileURLWithPath: metadata.rolloutPath)
+                guard let fingerprint = fingerprint(url) else { continue }
+                let key = stableHash("codex:\(metadata.rolloutPath)")
+                liveCacheKeys.insert(key)
+                if let entry = cache.entries[key], entry.matches(fingerprint) {
+                    parsedSources.append(entry.source)
+                    continue
+                }
+                let source = parseCodexSource(metadata, url: url, now: context.now)
+                parsedSources.append(source)
+                cache.entries[key] = LeadershipCacheEntry(fingerprint: fingerprint, source: source)
+                cacheChanged = true
             }
-            let source = parseCodexSource(metadata, url: url, now: context.now)
-            parsedSources.append(source)
-            cache.entries[key] = LeadershipCacheEntry(fingerprint: fingerprint, source: source)
-            cacheChanged = true
         }
 
-        for url in claudeTranscriptURLs(context: context, earliestDate: earliestDay) {
-            guard let fingerprint = fingerprint(url) else { continue }
-            let key = stableHash("claude:\(url.path)")
-            liveCacheKeys.insert(key)
-            if let entry = cache.entries[key], entry.matches(fingerprint) {
-                parsedSources.append(entry.source)
-                continue
-            }
-            let source = parseClaudeSource(url: url)
-            parsedSources.append(source)
-            cache.entries[key] = LeadershipCacheEntry(fingerprint: fingerprint, source: source)
-            cacheChanged = true
+        if runtimeScopes.contains(.mimoCode) {
+            parsedSources.append(contentsOf: mimoLeadershipSources(
+                context: context,
+                earliestDate: earliestDay
+            ))
         }
 
-        if cache.entries.keys.contains(where: { !liveCacheKeys.contains($0) }) {
+        if runtimeScopes.contains(.claudeCode) {
+            for url in claudeTranscriptURLs(context: context, earliestDate: earliestDay) {
+                guard let fingerprint = fingerprint(url) else { continue }
+                let key = stableHash("claude:\(url.path)")
+                liveCacheKeys.insert(key)
+                if let entry = cache.entries[key], entry.matches(fingerprint) {
+                    parsedSources.append(entry.source)
+                    continue
+                }
+                let source = parseClaudeSource(url: url)
+                parsedSources.append(source)
+                cache.entries[key] = LeadershipCacheEntry(fingerprint: fingerprint, source: source)
+                cacheChanged = true
+            }
+        }
+
+        if runtimeScopes == Set(RuntimeScope.allCases),
+           cache.entries.keys.contains(where: { !liveCacheKeys.contains($0) }) {
             cache.entries = cache.entries.filter { liveCacheKeys.contains($0.key) }
             cacheChanged = true
         }
@@ -237,78 +250,242 @@ final class LeadershipDataReader {
         )
     }
 
+    // MARK: - MimoCode
+
+    private struct MimoLeadershipAccumulator {
+        let worker: LeadershipWorker
+        var intervals: [LeadershipInterval] = []
+        var lastActivityAt = Date.distantPast
+    }
+
+    private func mimoLeadershipSources(
+        context: RuntimeLoadContext,
+        earliestDate: Date
+    ) -> [LeadershipParsedSource] {
+        guard let databaseURL = MimoCodeDataSourceLocator.databaseURL(context: context),
+              let sqliteURL = MimoCodeDataSourceLocator.sqliteURL()
+        else { return [] }
+        let databasePath = databaseURL.path
+        let sqlitePath = sqliteURL.path
+
+        let messageColumns = mimoTableColumns(
+            "message",
+            sqlitePath: sqlitePath,
+            databasePath: databasePath
+        )
+        guard ["id", "session_id", "time_created", "data"].allSatisfy(messageColumns.contains) else {
+            return []
+        }
+        let actorColumns = mimoTableColumns(
+            "actor_registry",
+            sqlitePath: sqlitePath,
+            databasePath: databasePath
+        )
+        let hasActorRegistry = actorColumns.contains("session_id") && actorColumns.contains("actor_id")
+        let agentIDExpression = messageColumns.contains("agent_id")
+            ? "COALESCE(NULLIF(m.agent_id, ''), 'main')"
+            : "'main'"
+        let actorModeExpression = hasActorRegistry && actorColumns.contains("mode")
+            ? "COALESCE(NULLIF(ar.mode, ''), CASE WHEN \(agentIDExpression) = 'main' THEN 'main' ELSE 'subagent' END)"
+            : "CASE WHEN \(agentIDExpression) = 'main' THEN 'main' ELSE 'subagent' END"
+        let parentActorExpression = hasActorRegistry && actorColumns.contains("parent_actor_id")
+            ? "ar.parent_actor_id"
+            : "NULL"
+        let backgroundExpression = hasActorRegistry && actorColumns.contains("background")
+            ? "COALESCE(ar.background, 0)"
+            : "0"
+        let actorJoin = hasActorRegistry
+            ? "LEFT JOIN actor_registry ar ON ar.session_id = m.session_id AND ar.actor_id = \(agentIDExpression)"
+            : ""
+        let importedMessagePredicate = mimoImportedMessageExclusionPredicate(
+            messageAlias: "m",
+            sqlitePath: sqlitePath,
+            databasePath: databasePath
+        )
+
+        let thresholdMilliseconds = Int64(earliestDate.timeIntervalSince1970 * 1_000)
+        let query = """
+        SELECT
+          m.id AS messageID,
+          m.session_id AS sessionID,
+          \(agentIDExpression) AS agentID,
+          m.time_created AS messageStartedAt,
+          CAST(json_extract(m.data, '$.time.completed') AS INTEGER) AS messageCompletedAt,
+          \(actorModeExpression) AS actorMode,
+          \(parentActorExpression) AS parentActorID,
+          \(backgroundExpression) AS background,
+          COALESCE(NULLIF(p.worktree, ''), s.directory, '') AS projectPath
+        FROM message m
+        JOIN session s ON s.id = m.session_id
+        LEFT JOIN project p ON p.id = s.project_id
+        \(actorJoin)
+        WHERE m.time_created >= \(thresholdMilliseconds)
+          AND json_valid(m.data)
+          AND json_extract(m.data, '$.role') = 'assistant'
+          AND json_extract(m.data, '$.time.completed') IS NOT NULL
+          \(importedMessagePredicate)
+        ORDER BY m.session_id ASC, agentID ASC, m.time_created ASC, m.id ASC;
+        """
+
+        // Only identifiers, actor topology, project location, and structured
+        // timestamps leave SQLite. Message text and tool arguments are never selected.
+        let rows = runSQLiteJSON(
+            sqlitePath: sqlitePath,
+            databasePath: databasePath,
+            query: query
+        )
+        var accumulators: [String: MimoLeadershipAccumulator] = [:]
+
+        for row in rows {
+            guard let messageID = leadershipStringValue(row["messageID"]),
+                  let sessionID = leadershipStringValue(row["sessionID"]),
+                  let agentID = leadershipStringValue(row["agentID"]),
+                  let messageStart = leadershipEpochDate(row["messageStartedAt"]),
+                  let messageEnd = leadershipEpochDate(row["messageCompletedAt"]),
+                  messageEnd > messageStart,
+                  messageEnd <= context.now.addingTimeInterval(5)
+            else { continue }
+
+            let actorMode = leadershipStringValue(row["actorMode"])?.lowercased() ?? ""
+            let isBackground = (numericValue(row["background"]) ?? 0) != 0
+            let kind: LeadershipWorkerKind
+            if agentID == "main" || actorMode == "main" {
+                kind = .main
+            } else if actorMode == "automation" {
+                kind = .automation
+            } else {
+                kind = .subagent
+            }
+            let workerID = mimoWorkerID(sessionID: sessionID, actorID: agentID, kind: kind)
+            let project = projectIdentity(
+                runtime: .mimoCode,
+                path: leadershipStringValue(row["projectPath"]) ?? ""
+            )
+            let parentActorID = leadershipStringValue(row["parentActorID"])
+                .flatMap { $0.isEmpty ? nil : $0 }
+                ?? (kind == .main ? nil : "main")
+            let parentID = parentActorID.map { actorID in
+                mimoWorkerID(
+                    sessionID: sessionID,
+                    actorID: actorID,
+                    kind: actorID == "main" ? .main : .subagent
+                )
+            }
+            let worker = LeadershipWorker(
+                id: workerID,
+                runtime: .mimoCode,
+                kind: kind,
+                projectID: project.id,
+                projectName: project.name,
+                parentID: parentID
+            )
+            var accumulator = accumulators[workerID]
+                ?? MimoLeadershipAccumulator(worker: worker)
+
+            accumulator.intervals.append(LeadershipInterval(
+                id: "mimo:message:\(stableHash(sessionID + "\u{0}" + messageID))",
+                workerID: workerID,
+                runtime: .mimoCode,
+                workerKind: kind,
+                projectID: project.id,
+                startAt: messageStart,
+                endAt: messageEnd,
+                quality: .fact,
+                isAutonomous: kind != .main || isBackground
+            ))
+            accumulator.lastActivityAt = max(accumulator.lastActivityAt, messageEnd)
+            accumulators[workerID] = accumulator
+        }
+
+        return accumulators.values
+            .map { accumulator in
+                LeadershipParsedSource(
+                    worker: accumulator.worker,
+                    intervals: accumulator.intervals,
+                    lastActivityAt: accumulator.lastActivityAt
+                )
+            }
+            .sorted { $0.lastActivityAt > $1.lastActivityAt }
+    }
+
+    private func mimoWorkerID(
+        sessionID: String,
+        actorID: String,
+        kind: LeadershipWorkerKind
+    ) -> String {
+        "mimo:\(kind.rawValue):\(stableHash(sessionID + "\u{0}" + actorID))"
+    }
+
+    private func mimoTableColumns(
+        _ table: String,
+        sqlitePath: String,
+        databasePath: String
+    ) -> Set<String> {
+        guard table.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else { return [] }
+        return Set(runSQLiteJSON(
+            sqlitePath: sqlitePath,
+            databasePath: databasePath,
+            query: "PRAGMA table_info(\(table));"
+        ).compactMap { leadershipStringValue($0["name"]) })
+    }
+
+    private func mimoImportedMessageExclusionPredicate(
+        messageAlias: String,
+        sqlitePath: String,
+        databasePath: String
+    ) -> String {
+        var predicates: [String] = []
+        for table in ["external_import", "claude_import"] {
+            let columns = mimoTableColumns(
+                table,
+                sqlitePath: sqlitePath,
+                databasePath: databasePath
+            )
+            guard columns.contains("session_id") else { continue }
+            if columns.contains("message_ids") {
+                predicates.append("""
+                NOT EXISTS (
+                  SELECT 1
+                  FROM \(table) imported
+                  WHERE imported.session_id = \(messageAlias).session_id
+                    AND (
+                      imported.message_ids IS NULL
+                      OR NOT json_valid(imported.message_ids)
+                      OR EXISTS (
+                        SELECT 1 FROM json_each(imported.message_ids) imported_message
+                        WHERE imported_message.value = \(messageAlias).id
+                      )
+                    )
+                )
+                """)
+            } else {
+                predicates.append("""
+                NOT EXISTS (
+                  SELECT 1 FROM \(table) imported
+                  WHERE imported.session_id = \(messageAlias).session_id
+                )
+                """)
+            }
+        }
+        return predicates.map { "AND \($0)" }.joined(separator: "\n")
+    }
+
     private func runSQLiteJSON(
         sqlitePath: String,
         databasePath: String,
         query: String
     ) -> [[String: Any]] {
-        let process = Process()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: sqlitePath)
-        process.arguments = ["-readonly", "-json", databasePath, query]
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            guard let data = readBoundedProcessOutput(
-                output.fileHandleForReading,
-                process: process,
-                maximumBytes: maximumSQLiteOutputBytes
-            ) else { return [] }
-            process.waitUntilExit()
-            guard process.terminationStatus == 0,
-                  let value = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-            else { return [] }
-            return value
-        } catch {
-            return []
-        }
-    }
-
-    private func readBoundedProcessOutput(
-        _ handle: FileHandle,
-        process: Process,
-        maximumBytes: Int
-    ) -> Data? {
-        guard let descriptor = try? POSIXPipeReader.duplicateDescriptor(for: handle) else {
-            terminate(process)
-            return nil
-        }
-        defer {
-            Darwin.close(descriptor)
-            try? handle.close()
-        }
-
-        var result = Data()
-        while true {
-            let chunk: Data
-            do {
-                guard let next = try POSIXPipeReader.readChunk(
-                    from: descriptor,
-                    maximumBytes: maximumSQLiteReadChunkBytes
-                ) else { break }
-                chunk = next
-            } catch {
-                terminate(process)
-                return nil
-            }
-            guard chunk.count <= maximumBytes,
-                  result.count <= maximumBytes - chunk.count else {
-                terminate(process)
-                return nil
-            }
-            result.append(chunk)
-        }
-        return result
-    }
-
-    private func terminate(_ process: Process) {
-        guard process.isRunning else { return }
-        let pid = process.processIdentifier
-        process.terminate()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
-            if process.isRunning { Darwin.kill(pid, SIGKILL) }
-        }
+        guard let result = MimoCodeProcessRunner.run(
+            executable: URL(fileURLWithPath: sqlitePath),
+            arguments: ["-readonly", "-json", "-cmd", ".timeout 1000", databasePath, query],
+            maximumOutputBytes: maximumSQLiteOutputBytes,
+            timeout: 5
+        ), !result.timedOut,
+           !result.outputExceededLimit,
+           result.terminationStatus == 0,
+           let value = try? JSONSerialization.jsonObject(with: result.output) as? [[String: Any]]
+        else { return [] }
+        return value
     }
 
     // MARK: - Claude Code
@@ -554,6 +731,19 @@ private func numericValue(_ value: Any?) -> Double? {
     case let string as String: Double(string)
     default: nil
     }
+}
+
+private func leadershipStringValue(_ value: Any?) -> String? {
+    if value is NSNull { return nil }
+    if let value = value as? String { return value }
+    if let value { return String(describing: value) }
+    return nil
+}
+
+private func leadershipEpochDate(_ value: Any?) -> Date? {
+    guard let epoch = numericValue(value), epoch > 0 else { return nil }
+    let seconds = epoch > 10_000_000_000 ? epoch / 1_000 : epoch
+    return Date(timeIntervalSince1970: seconds)
 }
 
 private func parseISODate(_ value: String) -> Date? {

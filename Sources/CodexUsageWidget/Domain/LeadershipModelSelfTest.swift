@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum LeadershipModelSelfTest {
     static func run() -> Bool {
@@ -83,22 +84,378 @@ enum LeadershipModelSelfTest {
                 activeDays: 1,
                 evidenceCoverage: 0.69
             ) == nil
+        let mimoLeadershipReaderCorrect = mimoLeadershipReaderFixture(
+            now: now,
+            calendar: calendar
+        )
+        let mimoLegacySchemaCorrect = mimoLegacySchemaFixture(
+            now: now,
+            calendar: calendar
+        )
+        let mimoImportExclusionCorrect = mimoImportExclusionFixture(
+            now: now,
+            calendar: calendar
+        )
 
-        let passed = oneDayScore != nil
-            && oneDayScore! <= 33
-            && matureScore == 100
-            && titleCases
-            && englishTitleCases
-            && topRankIsUnified
-            && hoursCorrect
-            && concurrencyCorrect
-            && agentCountCorrect
-            && estimatedExcluded
-            && autonomyPositive
-            && rootAutonomy == 0
-            && confidenceSeparate
+        let checks: [(String, Bool)] = [
+            ("one-day score exists", oneDayScore != nil),
+            ("one-day maturity cap", (oneDayScore ?? .max) <= 33),
+            ("mature score", matureScore == 100),
+            ("Chinese titles", titleCases),
+            ("English titles", englishTitleCases),
+            ("unified top rank", topRankIsUnified),
+            ("hours", hoursCorrect),
+            ("concurrency", concurrencyCorrect),
+            ("agent count", agentCountCorrect),
+            ("estimated intervals excluded", estimatedExcluded),
+            ("autonomy positive", autonomyPositive),
+            ("root autonomy", rootAutonomy == 0),
+            ("confidence separate", confidenceSeparate),
+            ("MimoCode reader", mimoLeadershipReaderCorrect),
+            ("MimoCode legacy schema", mimoLegacySchemaCorrect),
+            ("MimoCode import exclusion", mimoImportExclusionCorrect)
+        ]
+        let failedChecks = checks.filter { !$0.1 }.map(\.0)
+        let passed = failedChecks.isEmpty
+        if !failedChecks.isEmpty {
+            print("leadership model self-test failures: \(failedChecks.joined(separator: ", "))")
+        }
         print(passed ? "leadership model self-test passed" : "leadership model self-test failed")
         return passed
+    }
+
+    private static func mimoLeadershipReaderFixture(
+        now: Date,
+        calendar: Calendar
+    ) -> Bool {
+        guard let sqlitePath = ["/usr/bin/sqlite3", "/opt/homebrew/bin/sqlite3"]
+            .first(where: FileManager.default.isExecutableFile(atPath:))
+        else { return false }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexu-mimo-leadership-\(UUID().uuidString)", isDirectory: true)
+        let database = root.appendingPathComponent(".local/share/mimocode/mimocode.db")
+        let cache = root.appendingPathComponent("cache", isDirectory: true)
+        let previousHomeOverride = ProcessInfo.processInfo.environment["CODEXU_HOME_OVERRIDE"]
+        setenv("CODEXU_HOME_OVERRIDE", root.path, 1)
+        defer {
+            if let previousHomeOverride {
+                setenv("CODEXU_HOME_OVERRIDE", previousHomeOverride, 1)
+            } else {
+                unsetenv("CODEXU_HOME_OVERRIDE")
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: database.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            return false
+        }
+
+        let day = calendar.startOfDay(for: now)
+        let mainStart = milliseconds(day.addingTimeInterval(10 * 3600))
+        let mainEnd = milliseconds(day.addingTimeInterval(10.5 * 3600))
+        let subagentStart = milliseconds(day.addingTimeInterval(10.25 * 3600))
+        let subagentEnd = milliseconds(day.addingTimeInterval(10.75 * 3600))
+        let sql = """
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);
+        CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL);
+        CREATE TABLE actor_registry (
+          session_id TEXT NOT NULL,
+          actor_id TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          parent_actor_id TEXT,
+          background INTEGER NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_completed INTEGER,
+          PRIMARY KEY (session_id, actor_id)
+        );
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL DEFAULT 'main',
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        INSERT INTO project VALUES ('project-1', '/tmp/fixture-project');
+        INSERT INTO session VALUES ('session-1', 'project-1', '/tmp/fixture-project');
+        INSERT INTO actor_registry VALUES (
+          'session-1', 'main', 'main', NULL, 0, \(mainStart), \(mainEnd)
+        );
+        INSERT INTO actor_registry VALUES (
+          'session-1', 'worker-1', 'subagent', 'main', 1, \(subagentStart), \(subagentEnd)
+        );
+        INSERT INTO message VALUES (
+          'message-main', 'session-1', 'main', \(mainStart), \(mainEnd),
+          '{"role":"assistant","time":{"completed":\(mainEnd)}}'
+        );
+        INSERT INTO message VALUES (
+          'message-subagent', 'session-1', 'worker-1', \(subagentStart), \(subagentEnd),
+          '{"role":"assistant","time":{"completed":\(subagentEnd)}}'
+        );
+        """
+        guard executeSQLite(sqlitePath: sqlitePath, databasePath: database.path, sql: sql) else {
+            return false
+        }
+
+        let preference = StatisticsTimeZonePreference(selection: .utc, fixedIdentifier: "UTC")
+        let context = RuntimeLoadContext(
+            now: now,
+            homeDirectory: root,
+            cacheDirectory: cache,
+            statistics: StatisticsContext(
+                preference: preference,
+                now: now,
+                systemTimeZone: TimeZone(secondsFromGMT: 0)!
+            )
+        )
+        let reader = LeadershipDataReader()
+        let report = reader.load(
+            context: context,
+            runtimeScopes: [.mimoCode]
+        ).todayReport
+        let codexOnlyReport = reader.load(
+            context: context,
+            runtimeScopes: [.codex]
+        ).todayReport
+        let noRuntimeReport = reader.load(
+            context: context,
+            runtimeScopes: []
+        ).todayReport
+        let result = report?.agentCount == 2
+            && report?.peakConcurrency == 2
+            && abs((report?.aiHours ?? 0) - 1) < 0.001
+            && abs((report?.autonomousHours ?? 0) - 0.5) < 0.001
+            && report?.projectCount == 1
+            && report?.projects.first?.projectName == "fixture-project"
+            && (codexOnlyReport?.agentCount ?? 0) == 0
+            && abs(codexOnlyReport?.aiHours ?? 0) < 0.001
+            && (codexOnlyReport?.projectCount ?? 0) == 0
+            && (noRuntimeReport?.agentCount ?? 0) == 0
+            && abs(noRuntimeReport?.aiHours ?? 0) < 0.001
+            && (noRuntimeReport?.projectCount ?? 0) == 0
+        if !result {
+            print(
+                "MimoCode reader fixture values: "
+                    + "agents=\(report?.agentCount ?? -1), "
+                    + "peak=\(report?.peakConcurrency ?? -1), "
+                    + "hours=\(report?.aiHours ?? -1), "
+                    + "autonomous=\(report?.autonomousHours ?? -1), "
+                    + "projects=\(report?.projectCount ?? -1), "
+                    + "project=\(report?.projects.first?.projectName ?? "nil"), "
+                    + "codexAgents=\(codexOnlyReport?.agentCount ?? -1), "
+                    + "codexHours=\(codexOnlyReport?.aiHours ?? -1), "
+                    + "emptyAgents=\(noRuntimeReport?.agentCount ?? -1), "
+                    + "emptyHours=\(noRuntimeReport?.aiHours ?? -1)"
+            )
+        }
+        return result
+    }
+
+    private static func mimoLegacySchemaFixture(
+        now: Date,
+        calendar: Calendar
+    ) -> Bool {
+        guard let sqlitePath = ["/usr/bin/sqlite3", "/opt/homebrew/bin/sqlite3"]
+            .first(where: FileManager.default.isExecutableFile(atPath:))
+        else { return false }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexu-mimo-leadership-legacy-\(UUID().uuidString)", isDirectory: true)
+        let database = root.appendingPathComponent(".local/share/mimocode/mimocode.db")
+        let cache = root.appendingPathComponent("cache", isDirectory: true)
+        let previousHomeOverride = ProcessInfo.processInfo.environment["CODEXU_HOME_OVERRIDE"]
+        setenv("CODEXU_HOME_OVERRIDE", root.path, 1)
+        defer {
+            if let previousHomeOverride {
+                setenv("CODEXU_HOME_OVERRIDE", previousHomeOverride, 1)
+            } else {
+                unsetenv("CODEXU_HOME_OVERRIDE")
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: database.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            return false
+        }
+
+        let day = calendar.startOfDay(for: now)
+        let startedAt = milliseconds(day.addingTimeInterval(8 * 3600))
+        let completedAt = milliseconds(day.addingTimeInterval(8.5 * 3600))
+        let sql = """
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);
+        CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL);
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        INSERT INTO project VALUES ('legacy-project', '/tmp/legacy-fixture-project');
+        INSERT INTO session VALUES ('legacy-session', 'legacy-project', '/tmp/legacy-fixture-project');
+        INSERT INTO message VALUES (
+          'legacy-message', 'legacy-session', \(startedAt), \(completedAt),
+          '{"role":"assistant","time":{"completed":\(completedAt)}}'
+        );
+        """
+        guard executeSQLite(sqlitePath: sqlitePath, databasePath: database.path, sql: sql) else {
+            return false
+        }
+
+        let context = mimoContext(
+            root: root,
+            cache: cache,
+            now: now
+        )
+        let report = LeadershipDataReader().load(
+            context: context,
+            runtimeScopes: [.mimoCode]
+        ).todayReport
+        return report?.agentCount == 1
+            && abs((report?.aiHours ?? 0) - 0.5) < 0.001
+            && report?.evidenceCoverage == 1
+            && report?.projectCount == 1
+            && report?.projects.first?.projectName == "legacy-fixture-project"
+    }
+
+    private static func mimoImportExclusionFixture(
+        now: Date,
+        calendar: Calendar
+    ) -> Bool {
+        guard let sqlitePath = ["/usr/bin/sqlite3", "/opt/homebrew/bin/sqlite3"]
+            .first(where: FileManager.default.isExecutableFile(atPath:))
+        else { return false }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexu-mimo-leadership-import-\(UUID().uuidString)", isDirectory: true)
+        let database = root.appendingPathComponent(".local/share/mimocode/mimocode.db")
+        let cache = root.appendingPathComponent("cache", isDirectory: true)
+        let previousHomeOverride = ProcessInfo.processInfo.environment["CODEXU_HOME_OVERRIDE"]
+        setenv("CODEXU_HOME_OVERRIDE", root.path, 1)
+        defer {
+            if let previousHomeOverride {
+                setenv("CODEXU_HOME_OVERRIDE", previousHomeOverride, 1)
+            } else {
+                unsetenv("CODEXU_HOME_OVERRIDE")
+            }
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: database.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        } catch {
+            return false
+        }
+
+        let day = calendar.startOfDay(for: now)
+        let externalStart = milliseconds(day.addingTimeInterval(9 * 3600))
+        let externalEnd = milliseconds(day.addingTimeInterval(9.25 * 3600))
+        let claudeStart = milliseconds(day.addingTimeInterval(9.5 * 3600))
+        let claudeEnd = milliseconds(day.addingTimeInterval(9.75 * 3600))
+        let nativeStart = milliseconds(day.addingTimeInterval(10 * 3600))
+        let nativeEnd = milliseconds(day.addingTimeInterval(10.5 * 3600))
+        let sql = """
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);
+        CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, directory TEXT NOT NULL);
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL DEFAULT 'main',
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE external_import (session_id TEXT NOT NULL, message_ids TEXT);
+        CREATE TABLE claude_import (session_id TEXT NOT NULL, message_ids TEXT);
+        INSERT INTO project VALUES ('import-project', '/tmp/import-fixture-project');
+        INSERT INTO session VALUES ('mixed-session', 'import-project', '/tmp/import-fixture-project');
+        INSERT INTO external_import VALUES ('mixed-session', '["external-message"]');
+        INSERT INTO claude_import VALUES ('mixed-session', '["claude-message"]');
+        INSERT INTO message VALUES (
+          'external-message', 'mixed-session', 'main', \(externalStart), \(externalEnd),
+          '{"role":"assistant","time":{"completed":\(externalEnd)}}'
+        );
+        INSERT INTO message VALUES (
+          'claude-message', 'mixed-session', 'main', \(claudeStart), \(claudeEnd),
+          '{"role":"assistant","time":{"completed":\(claudeEnd)}}'
+        );
+        INSERT INTO message VALUES (
+          'native-message', 'mixed-session', 'main', \(nativeStart), \(nativeEnd),
+          '{"role":"assistant","time":{"completed":\(nativeEnd)}}'
+        );
+        """
+        guard executeSQLite(sqlitePath: sqlitePath, databasePath: database.path, sql: sql) else {
+            return false
+        }
+
+        let context = mimoContext(
+            root: root,
+            cache: cache,
+            now: now
+        )
+        let report = LeadershipDataReader().load(
+            context: context,
+            runtimeScopes: [.mimoCode]
+        ).todayReport
+        return report?.agentCount == 1
+            && abs((report?.aiHours ?? 0) - 0.5) < 0.001
+            && report?.projectCount == 1
+            && report?.projects.first?.projectName == "import-fixture-project"
+    }
+
+    private static func mimoContext(
+        root: URL,
+        cache: URL,
+        now: Date
+    ) -> RuntimeLoadContext {
+        let preference = StatisticsTimeZonePreference(selection: .utc, fixedIdentifier: "UTC")
+        return RuntimeLoadContext(
+            now: now,
+            homeDirectory: root,
+            cacheDirectory: cache,
+            statistics: StatisticsContext(
+                preference: preference,
+                now: now,
+                systemTimeZone: TimeZone(secondsFromGMT: 0)!
+            )
+        )
+    }
+
+    private static func executeSQLite(
+        sqlitePath: String,
+        databasePath: String,
+        sql: String
+    ) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: sqlitePath)
+        process.arguments = ["-batch", databasePath, sql]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    private static func milliseconds(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1_000).rounded())
     }
 
     private static func worker(

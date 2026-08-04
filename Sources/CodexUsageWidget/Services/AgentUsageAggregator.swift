@@ -90,7 +90,9 @@ struct AgentUsageAggregator {
                 uncachedInputTokens: (current?.uncachedInputTokens ?? 0) + item.uncachedInputTokens,
                 cachedInputTokens: (current?.cachedInputTokens ?? 0) + item.cachedInputTokens,
                 outputTokens: (current?.outputTokens ?? 0) + item.outputTokens,
-                estimatedCostUSD: aggregateEstimatedCost(current?.estimatedCostUSD, item.estimatedCostUSD),
+                estimatedCostUSD: current.map {
+                    aggregateEstimatedCost($0.estimatedCostUSD, item.estimatedCostUSD)
+                } ?? item.estimatedCostUSD,
                 inputPricePerMillion: item.inputPricePerMillion,
                 cachedInputPricePerMillion: item.cachedInputPricePerMillion,
                 outputPricePerMillion: item.outputPricePerMillion,
@@ -130,8 +132,8 @@ struct AgentUsageAggregator {
     }
 
     private func aggregateEstimatedCost(_ lhs: Double?, _ rhs: Double?) -> Double? {
-        guard lhs != nil || rhs != nil else { return nil }
-        return (lhs ?? 0) + (rhs ?? 0)
+        guard let lhs, let rhs else { return nil }
+        return lhs + rhs
     }
 
     private func aggregateDailyBuckets(_ buckets: [DailyTokenBucket]) -> [DailyTokenBucket] {
@@ -156,14 +158,28 @@ struct AgentUsageAggregator {
         var lifetime = PricedTokenUsage.zero
         var parsedFileCount = 0
         var tokenEventCount = 0
+        let costAvailability = DetailedUsageCostAvailability(
+            today: values.allSatisfy { $0.resolvedCostAvailability.today },
+            twentyFourHour: values.allSatisfy { $0.resolvedCostAvailability.twentyFourHour },
+            sevenDay: values.allSatisfy { $0.resolvedCostAvailability.sevenDay },
+            month: values.allSatisfy { $0.resolvedCostAvailability.month },
+            thirtyDay: values.allSatisfy { $0.resolvedCostAvailability.thirtyDay },
+            lifetime: values.allSatisfy { $0.resolvedCostAvailability.lifetime }
+        )
 
         for value in values {
-            today.add(tokens: value.today.tokens, costUSD: value.today.estimatedCostUSD)
-            twentyFourHour.add(tokens: value.twentyFourHour.tokens, costUSD: value.twentyFourHour.estimatedCostUSD)
-            sevenDay.add(tokens: value.sevenDay.tokens, costUSD: value.sevenDay.estimatedCostUSD)
-            month.add(tokens: value.month.tokens, costUSD: value.month.estimatedCostUSD)
-            thirtyDay.add(tokens: value.thirtyDay.tokens, costUSD: value.thirtyDay.estimatedCostUSD)
-            lifetime.add(tokens: value.lifetime.tokens, costUSD: value.lifetime.estimatedCostUSD)
+            today.add(tokens: value.today.tokens, costUSD: costAvailability.today ? value.today.estimatedCostUSD : 0)
+            twentyFourHour.add(
+                tokens: value.twentyFourHour.tokens,
+                costUSD: costAvailability.twentyFourHour ? value.twentyFourHour.estimatedCostUSD : 0
+            )
+            sevenDay.add(tokens: value.sevenDay.tokens, costUSD: costAvailability.sevenDay ? value.sevenDay.estimatedCostUSD : 0)
+            month.add(tokens: value.month.tokens, costUSD: costAvailability.month ? value.month.estimatedCostUSD : 0)
+            thirtyDay.add(
+                tokens: value.thirtyDay.tokens,
+                costUSD: costAvailability.thirtyDay ? value.thirtyDay.estimatedCostUSD : 0
+            )
+            lifetime.add(tokens: value.lifetime.tokens, costUSD: costAvailability.lifetime ? value.lifetime.estimatedCostUSD : 0)
             parsedFileCount += value.parsedFileCount
             tokenEventCount += value.tokenEventCount
         }
@@ -176,7 +192,8 @@ struct AgentUsageAggregator {
             thirtyDay: thirtyDay,
             lifetime: lifetime,
             parsedFileCount: parsedFileCount,
-            tokenEventCount: tokenEventCount
+            tokenEventCount: tokenEventCount,
+            costAvailability: costAvailability
         )
     }
 

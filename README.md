@@ -53,17 +53,17 @@ codexU 是一个 macOS 菜单栏与桌面应用，用来查看 OpenAI Codex / Ch
 - 今日总量使用系统菜单栏正文尺寸；5h/7d 标签与重置时间使用更易读、仍弱于主数值的动态辅助前景色。
 - 主界面顶部新增 Runtime 全局开关，可在 Codex、Claude Code 和 MimoCode 之间切换所有面板的数据范围。
 - 支持 Claude Code 本机 transcript 用量统计、最近 7 日趋势、项目排行、工具/Skill TOP 和任务看板基础能力。
-- 支持 MimoCode 本机数据库用量、半年用量趋势、分模型 token 明细、项目排行、工具/Skill TOP 和任务看板；总览估算按人民币/美元分别展示，无法确认的模型价格显示为不可用。
+- 支持 MimoCode 本机数据库用量、半年用量趋势、分模型 token 明细、项目排行、工具/Skill TOP 和任务看板；模型成本优先采用 `message.data.cost` 中由 MimoCode 计算并记录的 USD 上游估算，缺失时只在价格口径可确认的模型上按对应币种作本地参考估算。人民币与美元分别展示，均为参考值而非官方账单或订阅扣费；无法确认或记录覆盖不完整时保持不可用。
 - 模型用量支持滚动 24H、今日、近 7 天、近 30 天和累计五个时间维度，并可按模型或厂商搜索。
-- 模型明细展示厂商、相对用量、输入/缓存/输出价格、端到端估算速度、token 拆分、缓存率和对应币种的本地估算费用；记录不足时保持不可用。
+- 模型明细展示厂商、相对用量、输入/缓存/输出价格、端到端估算速度、token 拆分、缓存率，以及 Runtime 上游估算或对应币种的本地参考估算；记录不足时保持不可用。
 - 总览保持今日、近 7 天、本月和累计四个核心维度，并细分未缓存输入、命中缓存输入和输出。
 - 按 OpenAI API token 价格估算本月 API 等效价值，并在 Plus、Pro 100、Pro 200 和满额月价值之间展示进度刻度。
 - 在顶部概览最左侧用“等级徽章 + 指挥半径轨道”展示滚动 28 天 AI 领导力：徽章固定在圆心，得分、近 28 天领导 Agent、近 28 天 AI 工时和峰值并发使用 2×2 指标矩阵；轨道节点仍按今日 Agent 动态变化。双环紧随其右并保持原尺寸，左上角明确标注“用量”。
-- 下方仪表盘支持今日任务、AI 领导力、用量趋势、项目排行和 Skill 使用视图。AI 领导力始终评估 Codex 与 Claude Code 的合计表现；详情顶部用完整徽章路径展示全部等级节点，分值直接标在进度条上，再以四个核心指标、四维能力、每日 AI 工时/Agent/峰值组合趋势和项目贡献解释得分。
-- 今日任务按事实源自适应组织：Codex 使用“最近活跃、待继续、定时、今日归档”，Claude Code 使用本机 task 的“进行中、待处理、计划中、已完成”；近期活动与归档都不会被包装成仍在执行或成功完成。
+- 下方仪表盘支持今日任务、AI 领导力、用量趋势、项目排行和 Skill 使用视图。AI 领导力综合评估 Codex、Claude Code 与 MimoCode 的本机 Agent 活动；详情顶部用完整徽章路径展示全部等级节点，分值直接标在进度条上，再以四个核心指标、四维能力、每日 AI 工时/Agent/峰值组合趋势和项目贡献解释得分。
+- 今日任务按事实源自适应组织：Codex 使用“最近活跃、待继续、定时、今日归档”，Claude Code 使用本机 task 的“进行中、待处理、计划中、已完成”，MimoCode 使用本机 task 状态，并在缺失明确 task 时以 session 活动或归档作为回退。MimoCode 只有项目内格式合法且可验证的 `.mimocode/scheduled_tasks.json` 记录才进入定时列，prompt 正文不会被展示或持久化；近期活动与归档都不会被包装成仍在执行或成功完成。
 - 任务卡片优先展示标题、工作区、事实时间和可信状态；可确定时显示 automation 下次运行时间，只有存在有效 Session Deep Link 的卡片才提供整卡点击、hover、手型和键盘焦点反馈。
 - Codex 用量趋势展示最近半年的每日 token 热力图和模型活动概览，概览包含当前范围内的用量最高模型、活跃日期数、活跃模型数和范围日均用量；Claude Code 暂不支持模型归因，保留原有近 7 日摘要。
-- 在 Codex 用量趋势下方展示按模型分色的时间序列面积图，默认显示最近 30 天，可切换最近 60/90/180 天；图中同时显示总用量虚线、近 7 日总量、日均和较前 7 日变化。默认显示 Top 8 模型并将其余模型合并为“其他模型”。纵轴可切换 Token 或 API 等效估算费用。粗略线程口径没有费用拆分时，费用模式会明确标记为不可用。
+- Codex 与 MimoCode 用量趋势支持按模型分色的时间序列面积图，默认显示最近 30 天，可切换最近 60/90/180 天；图中同时显示总用量虚线、近 7 日总量、日均和较前 7 日变化。默认显示 Top 8 模型并将其余模型合并为“其他模型”。纵轴可切换 Token 或有完整上游记录的 USD 参考费用；粗略线程口径、覆盖不完整或缺少可靠成本时，费用模式会明确标记为不可用。
 - 展示最近 7 天与全部项目排行，包含 token、估算价值、线程数和最近活跃时间。
 - 展示工具调用 TOP 列表和 Skill 使用 TOP 列表，帮助判断本地 Codex 工作结构。
 - 以标准 macOS 窗口运行，主窗口默认保持紧凑布局，也可在 820–1280pt 范围内调整宽度；增加宽度不会改变卡片顺序和信息结构，并会恢复上次窗口尺寸。支持 Dock、系统窗口控制、最小化和关闭主窗口后继续后台运行，关闭主窗口会隐藏 Dock 图标并保留菜单栏图标。
@@ -110,7 +110,7 @@ codexU 目前通过 GitHub Release 的 DMG 安装包分发，不经过 Mac App S
 
 也可以在 Finder 中右键点击 `AgentDesk.app`，选择 **打开**，再确认系统安全提示。
 
-codexU 需要读取本机 `~/.codex/` 下的 Codex 数据；如果启用 Claude Code 或 MimoCode 统计，还会分别读取 `~/.claude/` 下的本机 transcript、任务和状态缓存，以及 `~/.local/share/mimocode/mimocode.db`。如果 macOS 弹出文件或文件夹访问授权，请允许访问，否则小组件无法读取本机 usage、线程和自动化任务信息。
+codexU 需要读取本机 `~/.codex/` 下的 Codex 数据；如果启用 Claude Code 或 MimoCode 统计，还会分别读取 `~/.claude/` 下的本机 transcript、任务和状态缓存，以及 MimoCode 本机数据库（默认 `~/.local/share/mimocode/mimocode.db`）、数据库中明确引用的 `SKILL.md` 和项目内 `.mimocode/scheduled_tasks.json`。MimoCode 读取范围限于结构化用量、模型/厂商、成本记录、工具/Skill 标识，以及 session、project、task 和定时规则的必要元数据；定时任务 prompt 仅用于确认记录结构，不会被展示或持久化，也不会展示回复正文、通用 tool arguments、tool output、raw logs 或账户令牌。如果 macOS 弹出文件或文件夹访问授权，请允许访问，否则小组件无法读取对应的本机统计和任务信息。
 
 ## 安装
 
@@ -133,7 +133,7 @@ codexU 需要读取本机 `~/.codex/` 下的 Codex 数据；如果启用 Claude 
 - 已登录 Codex 账户，额度信息才会显示。
 - Codex 至少使用过一次，以便生成 `~/.codex/state_5.sqlite`。
 - Claude Code 统计为可选能力；历史 token 来自 `~/.claude/projects/**/*.jsonl`，额度需要本地 statusLine snapshot cache。
-- MimoCode 统计为可选能力；本机用量来自 `~/.local/share/mimocode/mimocode.db`，目前不提供官方额度窗口。
+- MimoCode 统计为可选能力；本机用量来自 MimoCode 本机数据库，当前数据库不提供可供 codexU 验证的官方剩余额度或重置窗口，因此额度保持不可用，也不会根据本机 token 反推。
 - 从源码构建时需要 Xcode Command Line Tools。
 
 ## 从源码构建
@@ -198,10 +198,12 @@ Developer ID 签名和 Apple notarization 流程见 [DISTRIBUTION.md](DISTRIBUTI
 - Claude Code 历史 token：`~/.claude/projects/**/*.jsonl` 中 assistant message 的 `message.usage` 字段。
 - Claude Code 工具、Skill 和任务：transcript 中的 `tool_use.name` / 显式 Skill attribution，以及 `~/.claude/tasks/**/*.json`；Skill 路径缺失时按 Claude Code 的个人、项目、嵌套、插件和旧版 command 路径在当前文件系统中回退推断，无法确认时显示“当前未定位”。
 - Claude Code active 额度：可选读取 `~/Library/Caches/codexU/claude-code/statusline-snapshot.json`；缺失时 5 小时/7 日额度显示为 `--`。
-- MimoCode 本机 token、趋势、项目、工具、Skill 与任务：读取 `~/.local/share/mimocode/mimocode.db` 中的 message、session、project、part 和 task 结构化字段；项目和趋势按消息 token 事件聚合，工具 Token 按 session 内调用占比估算，Skill 静态 Token 来自仍可读取的本机 `SKILL.md`。
+- MimoCode 本机 token、趋势、项目、工具、Skill 与任务：读取 MimoCode 本机数据库（默认 `~/.local/share/mimocode/mimocode.db`）中的 message、session、project、part 和 task 结构化字段。项目和趋势按消息 token 事件聚合，工具 Token 按 session 内调用占比估算；Skill 只使用结构化加载记录，并在数据库明确给出路径且文件仍可读取时读取对应 `SKILL.md`，用于计算静态字节数和 token 估算，不展示或保存正文。任务优先采用本机 task 状态，缺失时以 session 活动/归档元数据回退。
+- MimoCode 定时任务：只读取已识别项目内格式合法且可验证的 `.mimocode/scheduled_tasks.json`，使用任务标识、类型、周期、创建时间和最近运行时间等必要元数据计算展示；prompt 仅用于确认记录结构，不展示或持久化正文。记录缺失、格式无效或规则无法可靠解释时不猜测定时安排或下次运行时间。
+- MimoCode 成本：优先采用 `message.data.cost` 中由 MimoCode 计算并记录的非零 USD 上游估算；上游零值也可能代表缺少价格元数据，因此按未知处理。缺失时，仅在模型、厂商、币种和价格口径能够确认时按对应币种作 API 等效估算。上游值和本地估算都只是本机统计参考，不代表官方账单、订阅扣费或最终结算；不同币种不会相加，今日、近 7 天、本月、累计及每日趋势分别检查覆盖，未知或覆盖不完整的范围不会伪造成 0 或部分费用。
 - 更新检测：默认访问 GitHub Releases API，读取 `shanggqm/codexU` 的公开 release 元数据，并把检查结果缓存到 `~/Library/Caches/codexU/update-check.json`。
 
-当前 Codex 额度 API 暴露的是滚动窗口百分比和重置时间，不暴露绝对配额数量；Claude Code 首版只读取本地历史记录和可选 active snapshot，不代表 Claude.ai 官方账单。更完整的数据口径和回退策略见 [RESEARCH.md](RESEARCH.md)。
+当前 Codex 额度 API 暴露的是滚动窗口百分比和重置时间，不暴露绝对配额数量；Claude Code 首版只读取本地历史记录和可选 active snapshot，不代表 Claude.ai 官方账单。MimoCode 本机数据库同样不是权威额度或账单接口，codexU 不会用本机 token 或成本记录推导剩余额度。更完整的数据口径和回退策略见 [RESEARCH.md](RESEARCH.md)。
 
 ## 常见问题
 
@@ -211,7 +213,11 @@ Developer ID 签名和 Apple notarization 流程见 [DISTRIBUTION.md](DISTRIBUTI
 
 ### codexU 会上传我的 Codex 线程或 usage 数据吗？
 
-不会。codexU 只在本机读取 Codex 账户额度、本机 SQLite usage 和 automation 元数据，不把这些数据上传到第三方服务。自动更新检测只请求 GitHub Release 的公开版本元数据，不携带本机 usage、线程、路径、日志或账户数据。
+不会。codexU 只在本机读取各 Runtime 所需的额度响应、SQLite/transcript 用量和任务/automation 元数据，不把这些数据上传到第三方服务，也不会上传 MimoCode 的数据库内容或 `SKILL.md`。自动更新检测只请求 GitHub Release 的公开版本元数据，不携带本机 usage、线程、路径、日志、Skill 正文或账户数据。
+
+### 为什么 MimoCode 不显示剩余额度？
+
+MimoCode 本机数据库记录的是本机活动和用量，不是权威的账户额度接口，也无法覆盖同一账户可能在其他工具或厂商产生的消耗。codexU 因此只展示可验证的本机统计，不根据 token 或成本记录猜测剩余额度、重置时间或账单金额。
 
 ### 为什么显示的是剩余百分比，而不是绝对额度？
 
