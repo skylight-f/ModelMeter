@@ -83,9 +83,26 @@ enum UsageSourceQuality: String, Equatable, Codable {
 struct TokenBreakdown: Equatable, Codable {
     var inputTokens: Int64
     var cachedInputTokens: Int64
+    var cacheWriteInputTokens: Int64
     var outputTokens: Int64
     var reasoningOutputTokens: Int64
     var totalTokens: Int64
+
+    init(
+        inputTokens: Int64,
+        cachedInputTokens: Int64,
+        cacheWriteInputTokens: Int64 = 0,
+        outputTokens: Int64,
+        reasoningOutputTokens: Int64,
+        totalTokens: Int64
+    ) {
+        self.inputTokens = inputTokens
+        self.cachedInputTokens = cachedInputTokens
+        self.cacheWriteInputTokens = cacheWriteInputTokens
+        self.outputTokens = outputTokens
+        self.reasoningOutputTokens = reasoningOutputTokens
+        self.totalTokens = totalTokens
+    }
 
     static let zero = TokenBreakdown(
         inputTokens: 0,
@@ -103,6 +120,14 @@ struct TokenBreakdown: Equatable, Codable {
         max(0, inputTokens - billableCachedInputTokens)
     }
 
+    var billableCacheWriteInputTokens: Int64 {
+        min(max(cacheWriteInputTokens, 0), uncachedInputTokens)
+    }
+
+    var ordinaryUncachedInputTokens: Int64 {
+        max(0, uncachedInputTokens - billableCacheWriteInputTokens)
+    }
+
     var visibleTotalTokens: Int64 {
         max(totalTokens, inputTokens + outputTokens)
     }
@@ -114,6 +139,7 @@ struct TokenBreakdown: Equatable, Codable {
     var isZero: Bool {
         inputTokens == 0
             && cachedInputTokens == 0
+            && cacheWriteInputTokens == 0
             && outputTokens == 0
             && reasoningOutputTokens == 0
             && totalTokens == 0
@@ -122,6 +148,7 @@ struct TokenBreakdown: Equatable, Codable {
     mutating func add(_ other: TokenBreakdown) {
         inputTokens += other.inputTokens
         cachedInputTokens += other.cachedInputTokens
+        cacheWriteInputTokens += other.cacheWriteInputTokens
         outputTokens += other.outputTokens
         reasoningOutputTokens += other.reasoningOutputTokens
         totalTokens += other.totalTokens
@@ -131,6 +158,7 @@ struct TokenBreakdown: Equatable, Codable {
         TokenBreakdown(
             inputTokens: inputTokens - previous.inputTokens,
             cachedInputTokens: cachedInputTokens - previous.cachedInputTokens,
+            cacheWriteInputTokens: cacheWriteInputTokens - previous.cacheWriteInputTokens,
             outputTokens: outputTokens - previous.outputTokens,
             reasoningOutputTokens: reasoningOutputTokens - previous.reasoningOutputTokens,
             totalTokens: totalTokens - previous.totalTokens
@@ -141,12 +169,24 @@ struct TokenBreakdown: Equatable, Codable {
 struct PricedTokenUsage: Equatable, Codable {
     var tokens: TokenBreakdown
     var estimatedCostUSD: Double
+    var usesReferencePricing: Bool
 
-    static let zero = PricedTokenUsage(tokens: .zero, estimatedCostUSD: 0)
+    init(tokens: TokenBreakdown, estimatedCostUSD: Double, usesReferencePricing: Bool = false) {
+        self.tokens = tokens
+        self.estimatedCostUSD = estimatedCostUSD
+        self.usesReferencePricing = usesReferencePricing
+    }
 
-    mutating func add(tokens addedTokens: TokenBreakdown, costUSD: Double) {
+    static let zero = PricedTokenUsage(tokens: .zero, estimatedCostUSD: 0, usesReferencePricing: false)
+
+    mutating func add(
+        tokens addedTokens: TokenBreakdown,
+        costUSD: Double,
+        usesReferencePricing addedUsesReferencePricing: Bool = false
+    ) {
         tokens.add(addedTokens)
         estimatedCostUSD += costUSD
+        usesReferencePricing = usesReferencePricing || addedUsesReferencePricing
     }
 }
 
@@ -375,6 +415,7 @@ struct LocalUsage: Equatable {
     let recentThreads: [LocalThread]
     let detailedUsage: DetailedUsage?
     let usageTrend: UsageTrend?
+    let inferencePerformance: ModelInferencePerformanceHistory?
     let projectBoard: ProjectBoard?
     let toolUsages: [ToolUsage]
     let skillUsages: [SkillUsage]
@@ -550,21 +591,36 @@ struct ModelTokenPrice {
     let model: String
     let inputPerMillion: Double
     let cachedInputPerMillion: Double
+    let cacheWriteInputPerMillion: Double
     let outputPerMillion: Double
     let currency: ModelTokenCurrency
+    let fastModeMultiplier: Double?
+    let longContextInputMultiplier: Double?
+    let longContextOutputMultiplier: Double?
+    let usesReferencePricing: Bool
 
     init(
         model: String,
         inputPerMillion: Double,
         cachedInputPerMillion: Double,
         outputPerMillion: Double,
-        currency: ModelTokenCurrency = .usd
+        currency: ModelTokenCurrency = .usd,
+        cacheWriteInputPerMillion: Double? = nil,
+        fastModeMultiplier: Double? = nil,
+        longContextInputMultiplier: Double? = nil,
+        longContextOutputMultiplier: Double? = nil,
+        usesReferencePricing: Bool = false
     ) {
         self.model = model
         self.inputPerMillion = inputPerMillion
         self.cachedInputPerMillion = cachedInputPerMillion
-        self.outputPerMillion = outputPerMillion
         self.currency = currency
+        self.cacheWriteInputPerMillion = cacheWriteInputPerMillion ?? inputPerMillion
+        self.outputPerMillion = outputPerMillion
+        self.fastModeMultiplier = fastModeMultiplier
+        self.longContextInputMultiplier = longContextInputMultiplier
+        self.longContextOutputMultiplier = longContextOutputMultiplier
+        self.usesReferencePricing = usesReferencePricing
     }
 }
 
@@ -583,6 +639,7 @@ private struct SessionUsageDelta: Codable {
     let model: String?
     let modelProvider: String?
     var endToEndDurationMs: Double?
+    let serviceTier: String?
     let eventIdentity: CodexTokenEventIdentity
 }
 
@@ -598,14 +655,40 @@ private struct SessionUsageCacheEntry: Codable {
     let hasTokenEvents: Bool
     let tokenEventCount: Int
     let deltas: [SessionUsageDelta]
+    let inferenceSamples: [ModelInferenceSample]?
+    let inferenceSchemaVersion: Int?
     let toolCalls: [String: Int]
     let skillLoads: [SkillLoadEvent]
+
+    var resolvedInferenceSamples: [ModelInferenceSample] {
+        inferenceSamples ?? []
+    }
 }
 
 private struct SessionUsageDiskCache: Codable {
     let version: Int
     let entries: [String: SessionUsageCacheEntry]
 }
+
+private let inferenceBoundaryPayloadTypes: Set<String> = [
+    "function_call_output",
+    "custom_tool_call_output",
+    "tool_search_output",
+    "mcp_tool_call_end",
+    "web_search_end",
+    "patch_apply_end",
+    "image_generation_end"
+]
+
+private let modelOutputPayloadTypes: Set<String> = [
+    "reasoning",
+    "agent_reasoning",
+    "agent_message",
+    "function_call",
+    "custom_tool_call",
+    "tool_search_call",
+    "web_search_call"
+]
 
 private struct DetailedUsageAccumulator {
     var today = PricedTokenUsage.zero
@@ -621,28 +704,29 @@ private struct DetailedUsageAccumulator {
         _ tokens: TokenBreakdown,
         at date: Date,
         price: ModelTokenPrice,
+        serviceTier: String?,
         dayStart: Date,
         twentyFourHourStart: Date,
         sevenDayStart: Date,
         monthStart: Date,
         thirtyDayStart: Date
     ) {
-        let cost = estimatedCostUSD(tokens: tokens, price: price)
-        lifetime.add(tokens: tokens, costUSD: cost)
+        let cost = estimatedCostUSD(tokens: tokens, price: price, serviceTier: serviceTier)
+        lifetime.add(tokens: tokens, costUSD: cost, usesReferencePricing: price.usesReferencePricing)
         if date >= monthStart {
-            month.add(tokens: tokens, costUSD: cost)
+            month.add(tokens: tokens, costUSD: cost, usesReferencePricing: price.usesReferencePricing)
         }
         if date >= thirtyDayStart {
             thirtyDay.add(tokens: tokens, costUSD: cost)
         }
         if date >= sevenDayStart {
-            sevenDay.add(tokens: tokens, costUSD: cost)
+            sevenDay.add(tokens: tokens, costUSD: cost, usesReferencePricing: price.usesReferencePricing)
         }
         if date >= twentyFourHourStart {
             twentyFourHour.add(tokens: tokens, costUSD: cost)
         }
         if date >= dayStart {
-            today.add(tokens: tokens, costUSD: cost)
+            today.add(tokens: tokens, costUSD: cost, usesReferencePricing: price.usesReferencePricing)
         }
     }
 
@@ -754,6 +838,7 @@ private struct SkillUsageAccumulator {
 private struct LocalAnalytics: Equatable, Codable {
     let detailedUsage: DetailedUsage?
     let usageTrend: UsageTrend?
+    let inferencePerformance: ModelInferencePerformanceHistory?
     let recentProjects: [ProjectUsage]
     let toolUsages: [ToolUsage]
     let skillUsages: [SkillUsage]
@@ -1311,8 +1396,9 @@ final class UsageStore: ObservableObject {
 
 final class CodexUsageReader {
     private let fileManager = FileManager.default
-    private let localAnalyticsCacheVersion = 13
-    private let sessionUsageCacheVersion = 9
+    private let localAnalyticsCacheVersion = 15
+    private let sessionUsageCacheVersion = 10
+    private let inferenceSampleSchemaVersion = 2
     private static let memorySessionUsageCacheLimit = 64
     private static let persistentSessionUsageCacheLimit = 1_024
     private static let maximumPersistentCacheBytes: Int64 = 128 * 1_024 * 1_024
@@ -1882,6 +1968,7 @@ final class CodexUsageReader {
                 calendar: calendar,
                 forkBaselines: forkBaselines
             ),
+            inferencePerformance: analytics.inferencePerformance,
             projectBoard: projectBoard,
             toolUsages: analytics.toolUsages,
             skillUsages: analytics.skillUsages,
@@ -1911,6 +1998,7 @@ final class CodexUsageReader {
         return LocalAnalytics(
             detailedUsage: nil,
             usageTrend: nil,
+            inferencePerformance: analytics.inferencePerformance,
             recentProjects: [],
             toolUsages: analytics.toolUsages.map { usage in
                 ToolUsage(
@@ -1938,6 +2026,33 @@ final class CodexUsageReader {
     ) -> LocalAnalytics {
         let calendar = statistics.calendar
         let trendStart = calendar.date(byAdding: .day, value: -190, to: dayStart) ?? sevenDayStart
+        let inferenceHistoryStart = calendar.date(byAdding: .day, value: -27, to: dayStart) ?? dayStart
+        let inferenceRetentionStart = calendar.date(byAdding: .day, value: -34, to: dayStart)
+            ?? inferenceHistoryStart
+        var inferenceArchive = ModelInferenceHistoryStore.load(fileManager: fileManager, now: dayStart)
+        let loadedInferenceArchive = inferenceArchive
+        inferenceArchive.compact(
+            retainingSince: inferenceRetentionStart,
+            maximumSampleCount: ModelInferenceHistoryStore.maximumSampleCount
+        )
+        if inferenceArchive != loadedInferenceArchive,
+           !ModelInferenceHistoryStore.save(inferenceArchive, fileManager: fileManager) {
+            messages.append("推理表现历史清理后暂时无法写入本机")
+        }
+        let inferenceArchiveBeforeCollection = inferenceArchive
+
+        func makeInferenceHistory() -> ModelInferencePerformanceHistory? {
+            ModelInferencePerformanceBuilder.makeHistory(
+                samples: inferenceArchive.samples,
+                recordingStartedAt: inferenceArchive.recordingStartedAt,
+                dayStart: dayStart,
+                calendar: calendar
+            )
+        }
+
+        func shouldCollectInference(for source: SessionUsageSource) -> Bool {
+            source.updatedAt.map { $0 >= inferenceHistoryStart } ?? true
+        }
         let sourceQuery = """
         SELECT id, rollout_path AS rolloutPath, model, model_provider AS modelProvider, cwd, updated_at AS updatedAt
         FROM threads
@@ -1953,7 +2068,10 @@ final class CodexUsageReader {
                 return nil
             }
             return SessionUsageSource(
-                threadId: object["id"] as? String ?? path,
+                threadId: ModelInferenceHistoryStore.sourceIdentifier(
+                    threadID: object["id"] as? String,
+                    rolloutPath: path
+                ),
                 rolloutPath: path,
                 model: object["model"] as? String,
                 modelProvider: object["modelProvider"] as? String,
@@ -1967,6 +2085,7 @@ final class CodexUsageReader {
             return LocalAnalytics(
                 detailedUsage: nil,
                 usageTrend: nil,
+                inferencePerformance: makeInferenceHistory(),
                 recentProjects: [],
                 toolUsages: [],
                 skillUsages: [],
@@ -2072,11 +2191,14 @@ final class CodexUsageReader {
             uniqueKeysWithValues: sources.map { ($0.threadId, $0) }
         )
         var inheritedPrefixLengthByThreadId: [String: Int] = [:]
+        var inheritedInferencePrefixLengthByThreadId: [String: Int] = [:]
         var forkBaselineTokensByThreadId: [String: Int64] = [:]
 
         for source in sources {
+            let collectSourceInference = shouldCollectInference(for: source)
             guard let entry = cachedSessionUsage(
                 source: source,
+                inferenceStart: collectSourceInference ? inferenceHistoryStart : nil,
                 fractionalFormatter: fractionalFormatter,
                 plainFormatter: plainFormatter
             ),
@@ -2084,6 +2206,9 @@ final class CodexUsageReader {
             let parentSource = sourceByThreadId[parentId],
             let parentEntry = cachedSessionUsage(
                 source: parentSource,
+                inferenceStart: (collectSourceInference || shouldCollectInference(for: parentSource))
+                    ? inferenceHistoryStart
+                    : nil,
                 fractionalFormatter: fractionalFormatter,
                 plainFormatter: plainFormatter
             ) else { continue }
@@ -2098,16 +2223,33 @@ final class CodexUsageReader {
                     .prefix(inheritedPrefixLength)
                     .reduce(0) { $0 + $1.tokens.totalTokens }
             }
+            let inheritedInferencePrefixLength = CodexForkUsageDeduplicator.inheritedPrefixLength(
+                child: entry.resolvedInferenceSamples.map(\.eventIdentity),
+                parent: parentEntry.resolvedInferenceSamples.map(\.eventIdentity)
+            )
+            if inheritedInferencePrefixLength > 0 {
+                inheritedInferencePrefixLengthByThreadId[source.threadId] = inheritedInferencePrefixLength
+            }
         }
 
         for source in sources {
+            let collectInference = shouldCollectInference(for: source)
             guard let entry = cachedSessionUsage(
                 source: source,
+                inferenceStart: collectInference ? inferenceHistoryStart : nil,
                 fractionalFormatter: fractionalFormatter,
                 plainFormatter: plainFormatter
             ) else { continue }
             let inheritedPrefixLength = inheritedPrefixLengthByThreadId[source.threadId] ?? 0
             let effectiveDeltas = entry.deltas.dropFirst(inheritedPrefixLength)
+            let inheritedInferencePrefixLength = inheritedInferencePrefixLengthByThreadId[source.threadId] ?? 0
+            if collectInference {
+                inferenceArchive.replaceSamples(
+                    for: source.threadId,
+                    with: Array(entry.resolvedInferenceSamples.dropFirst(inheritedInferencePrefixLength)),
+                    retainingSince: inferenceRetentionStart
+                )
+            }
 
             if entry.hasTokenEvents {
                 accumulator.parsedFileCount += 1
@@ -2121,12 +2263,17 @@ final class CodexUsageReader {
                 let price = modelTokenPrice(for: model)
                 let modelName = normalizedModelName(model, fallback: price.model)
                 let modelKey = modelUsageBucketKey(model: modelName, provider: eventProvider)
-                let cost = estimatedCostUSD(tokens: delta.tokens, price: price)
-                sessionUsage.add(tokens: delta.tokens, costUSD: cost)
+                let cost = estimatedCostUSD(tokens: delta.tokens, price: price, serviceTier: delta.serviceTier)
+                sessionUsage.add(
+                    tokens: delta.tokens,
+                    costUSD: cost,
+                    usesReferencePricing: price.usesReferencePricing
+                )
                 accumulator.add(
                     delta.tokens,
                     at: delta.date,
                     price: price,
+                    serviceTier: delta.serviceTier,
                     dayStart: dayStart,
                     twentyFourHourStart: twentyFourHourStart,
                     sevenDayStart: sevenDayStart,
@@ -2163,13 +2310,21 @@ final class CodexUsageReader {
                 if delta.date >= trendStart {
                     let key = statistics.dayKey(for: delta.date)
                     var usage = dailyUsage[key] ?? .zero
-                    usage.add(tokens: delta.tokens, costUSD: cost)
+                    usage.add(
+                        tokens: delta.tokens,
+                        costUSD: cost,
+                        usesReferencePricing: price.usesReferencePricing
+                    )
                     dailyUsage[key] = usage
 
                     let modelID = modelUsageIdentifier(for: model)
                     var modelUsage = dailyUsageByModel[modelID] ?? [:]
                     var modelDayUsage = modelUsage[key] ?? .zero
-                    modelDayUsage.add(tokens: delta.tokens, costUSD: cost)
+                    modelDayUsage.add(
+                        tokens: delta.tokens,
+                        costUSD: cost,
+                        usesReferencePricing: price.usesReferencePricing
+                    )
                     modelUsage[key] = modelDayUsage
                     dailyUsageByModel[modelID] = modelUsage
                     if let model {
@@ -2214,6 +2369,15 @@ final class CodexUsageReader {
             }
         }
 
+        inferenceArchive.compact(
+            retainingSince: inferenceRetentionStart,
+            maximumSampleCount: ModelInferenceHistoryStore.maximumSampleCount
+        )
+        if inferenceArchive != inferenceArchiveBeforeCollection,
+           !ModelInferenceHistoryStore.save(inferenceArchive, fileManager: fileManager) {
+            messages.append("推理表现历史暂时无法写入本机")
+        }
+
         writePersistentSessionUsageCache()
         let skillUsages = makeSkillUsages(
             from: skillUsage,
@@ -2225,6 +2389,7 @@ final class CodexUsageReader {
             let analytics = LocalAnalytics(
                 detailedUsage: nil,
                 usageTrend: nil,
+                inferencePerformance: makeInferenceHistory(),
                 recentProjects: [],
                 toolUsages: toolUsage.values
                     .map { $0.makeUsage() }
@@ -2257,6 +2422,7 @@ final class CodexUsageReader {
                 modelDailyUsage: dailyUsageByModel,
                 modelNamesByID: modelNamesByID
             ),
+            inferencePerformance: makeInferenceHistory(),
             recentProjects: recentProjectUsage.values
                 .map { $0.makeUsage() }
                 .filter { $0.tokens > 0 }
@@ -2327,13 +2493,21 @@ final class CodexUsageReader {
 
         for bucket in buckets {
             if bucket.date >= sevenDayStart {
-                sevenDay.add(tokens: bucket.usage.tokens, costUSD: bucket.usage.estimatedCostUSD)
+                sevenDay.add(
+                    tokens: bucket.usage.tokens,
+                    costUSD: bucket.usage.estimatedCostUSD,
+                    usesReferencePricing: bucket.usage.usesReferencePricing
+                )
             } else if bucket.date >= previousSevenDayStart {
                 previousSevenDayTokens += bucket.tokens
             }
 
             if bucket.date >= monthStart {
-                month.add(tokens: bucket.usage.tokens, costUSD: bucket.usage.estimatedCostUSD)
+                month.add(
+                    tokens: bucket.usage.tokens,
+                    costUSD: bucket.usage.estimatedCostUSD,
+                    usesReferencePricing: bucket.usage.usesReferencePricing
+                )
             }
         }
 
@@ -2657,9 +2831,16 @@ final class CodexUsageReader {
 
     private func cachedSessionUsage(
         source: SessionUsageSource,
+        inferenceStart: Date?,
         fractionalFormatter: ISO8601DateFormatter,
         plainFormatter: ISO8601DateFormatter
     ) -> SessionUsageCacheEntry? {
+        let collectInference = inferenceStart != nil
+        func retainedInferenceSamples(_ samples: [ModelInferenceSample]) -> [ModelInferenceSample] {
+            guard let inferenceStart else { return [] }
+            return samples.filter { $0.completedAt >= inferenceStart }
+        }
+
         let url = URL(fileURLWithPath: source.rolloutPath)
         guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
               let fileSize = (attributes[.size] as? NSNumber)?.int64Value
@@ -2667,36 +2848,63 @@ final class CodexUsageReader {
 
         let modificationDate = attributes[.modificationDate] as? Date
         if let cached = memorySessionUsageCacheEntry(for: source.rolloutPath),
-           sameSessionFileIdentity(cached, fileSize: fileSize, modificationDate: modificationDate) {
+           sameSessionFileIdentity(cached, fileSize: fileSize, modificationDate: modificationDate),
+           !collectInference || cached.inferenceSchemaVersion == inferenceSampleSchemaVersion {
             return cached
         }
 
         if let cached = persistentSessionUsageCache()[source.rolloutPath],
-           sameSessionFileIdentity(cached, fileSize: fileSize, modificationDate: modificationDate) {
+           sameSessionFileIdentity(cached, fileSize: fileSize, modificationDate: modificationDate),
+           !collectInference || cached.inferenceSchemaVersion == inferenceSampleSchemaVersion {
             storeSessionUsageCacheEntry(cached, for: source.rolloutPath, markDirty: false)
             return cached
         }
 
-        let eventPattern = #""type":"(session_meta|turn_context|token_count|task_complete|function_call|custom_tool_call)"|"(model|provider)[A-Za-z_]*":"#
+        let baseEventPattern = #""type":"(session_meta|turn_context|thread_settings_applied|token_count|task_complete|function_call|custom_tool_call)"|"(model|provider)[A-Za-z_]*":"#
+        let inferenceEventPattern = #""type":"(session_meta|turn_context|thread_settings_applied|token_count|task_complete|function_call|custom_tool_call|function_call_output|custom_tool_call_output|tool_search_call|tool_search_output|web_search_call|mcp_tool_call_end|web_search_end|patch_apply_end|image_generation_end|reasoning|agent_message|agent_reasoning)"|"role":"assistant"|"(model|provider)[A-Za-z_]*":"#
+        let eventPattern = collectInference ? inferenceEventPattern : baseEventPattern
         let sessionMetaNeedle = Data(#""type":"session_meta""#.utf8)
         let turnContextNeedle = Data(#""type":"turn_context""#.utf8)
+        let threadSettingsNeedle = Data(#""type":"thread_settings_applied""#.utf8)
         let tokenCountNeedle = Data(#""type":"token_count""#.utf8)
         let taskCompleteNeedle = Data(#""type":"task_complete""#.utf8)
         let functionCallNeedle = Data(#""type":"function_call""#.utf8)
         let customToolCallNeedle = Data(#""type":"custom_tool_call""#.utf8)
         let modelNeedle = Data(#""model""#.utf8)
         let providerNeedle = Data(#""provider""#.utf8)
+        let inferenceBoundaryNeedles = [
+            Data(#""type":"function_call_output""#.utf8),
+            Data(#""type":"custom_tool_call_output""#.utf8),
+            Data(#""type":"tool_search_output""#.utf8),
+            Data(#""type":"mcp_tool_call_end""#.utf8),
+            Data(#""type":"web_search_end""#.utf8),
+            Data(#""type":"patch_apply_end""#.utf8),
+            Data(#""type":"image_generation_end""#.utf8)
+        ]
+        let modelOutputNeedles = [
+            Data(#""type":"reasoning""#.utf8),
+            Data(#""type":"agent_reasoning""#.utf8),
+            Data(#""type":"agent_message""#.utf8),
+            Data(#""role":"assistant""#.utf8),
+            functionCallNeedle,
+            customToolCallNeedle,
+            Data(#""type":"tool_search_call""#.utf8),
+            Data(#""type":"web_search_call""#.utf8)
+        ]
         if let parsed = parseSessionUsageWithGrep(
             url: url,
             eventPattern: eventPattern,
             sessionMetaNeedle: sessionMetaNeedle,
             turnContextNeedle: turnContextNeedle,
+            threadSettingsNeedle: threadSettingsNeedle,
             tokenCountNeedle: tokenCountNeedle,
             taskCompleteNeedle: taskCompleteNeedle,
             functionCallNeedle: functionCallNeedle,
             customToolCallNeedle: customToolCallNeedle,
             modelNeedle: modelNeedle,
             providerNeedle: providerNeedle,
+            inferenceBoundaryNeedles: inferenceBoundaryNeedles,
+            modelOutputNeedles: modelOutputNeedles,
             fractionalFormatter: fractionalFormatter,
             plainFormatter: plainFormatter
         ) {
@@ -2707,6 +2915,8 @@ final class CodexUsageReader {
                 hasTokenEvents: parsed.hasTokenEvents,
                 tokenEventCount: parsed.tokenEventCount,
                 deltas: parsed.deltas,
+                inferenceSamples: retainedInferenceSamples(parsed.inferenceSamples),
+                inferenceSchemaVersion: collectInference ? inferenceSampleSchemaVersion : nil,
                 toolCalls: parsed.toolCalls,
                 skillLoads: parsed.skillLoads
             )
@@ -2720,12 +2930,15 @@ final class CodexUsageReader {
         var buffer = Data()
         var forkedFromId: String?
         var activeModel: String?
+        var activeServiceTier: String?
+        var inferenceTracker = ModelInferenceCallTracker()
         var counterState = CodexTokenCounterState()
         var currentModel = source.model
         var currentProvider = source.modelProvider
         var sawTokenEvent = false
         var tokenEventCount = 0
         var deltas: [SessionUsageDelta] = []
+        var inferenceSamples: [ModelInferenceSample] = []
         var toolCalls: [String: Int] = [:]
         var skillLoads: [SkillLoadEvent] = []
         var pendingDurationDeltaIndex: Int?
@@ -2747,22 +2960,28 @@ final class CodexUsageReader {
                         lineData,
                         sessionMetaNeedle: sessionMetaNeedle,
                         turnContextNeedle: turnContextNeedle,
+                        threadSettingsNeedle: threadSettingsNeedle,
                         tokenCountNeedle: tokenCountNeedle,
                         taskCompleteNeedle: taskCompleteNeedle,
                         functionCallNeedle: functionCallNeedle,
                         customToolCallNeedle: customToolCallNeedle,
                         modelNeedle: modelNeedle,
                         providerNeedle: providerNeedle,
+                        inferenceBoundaryNeedles: inferenceBoundaryNeedles,
+                        modelOutputNeedles: modelOutputNeedles,
                         fractionalFormatter: fractionalFormatter,
                         plainFormatter: plainFormatter,
                         forkedFromId: &forkedFromId,
                         activeModel: &activeModel,
+                        activeServiceTier: &activeServiceTier,
+                        inferenceTracker: &inferenceTracker,
                         counterState: &counterState,
                         currentModel: &currentModel,
                         currentProvider: &currentProvider,
                         sawTokenEvent: &sawTokenEvent,
                         tokenEventCount: &tokenEventCount,
                         deltas: &deltas,
+                        inferenceSamples: &inferenceSamples,
                         toolCalls: &toolCalls,
                         skillLoads: &skillLoads,
                         pendingDurationDeltaIndex: &pendingDurationDeltaIndex
@@ -2781,22 +3000,28 @@ final class CodexUsageReader {
                 buffer,
                 sessionMetaNeedle: sessionMetaNeedle,
                 turnContextNeedle: turnContextNeedle,
+                threadSettingsNeedle: threadSettingsNeedle,
                 tokenCountNeedle: tokenCountNeedle,
                 taskCompleteNeedle: taskCompleteNeedle,
                 functionCallNeedle: functionCallNeedle,
                 customToolCallNeedle: customToolCallNeedle,
                 modelNeedle: modelNeedle,
                 providerNeedle: providerNeedle,
+                inferenceBoundaryNeedles: inferenceBoundaryNeedles,
+                modelOutputNeedles: modelOutputNeedles,
                 fractionalFormatter: fractionalFormatter,
                 plainFormatter: plainFormatter,
                 forkedFromId: &forkedFromId,
                 activeModel: &activeModel,
+                activeServiceTier: &activeServiceTier,
+                inferenceTracker: &inferenceTracker,
                 counterState: &counterState,
                 currentModel: &currentModel,
                 currentProvider: &currentProvider,
                 sawTokenEvent: &sawTokenEvent,
                 tokenEventCount: &tokenEventCount,
                 deltas: &deltas,
+                inferenceSamples: &inferenceSamples,
                 toolCalls: &toolCalls,
                 skillLoads: &skillLoads,
                 pendingDurationDeltaIndex: &pendingDurationDeltaIndex
@@ -2810,6 +3035,8 @@ final class CodexUsageReader {
             hasTokenEvents: sawTokenEvent,
             tokenEventCount: tokenEventCount,
             deltas: deltas,
+            inferenceSamples: retainedInferenceSamples(inferenceSamples),
+            inferenceSchemaVersion: collectInference ? inferenceSampleSchemaVersion : nil,
             toolCalls: toolCalls,
             skillLoads: skillLoads
         )
@@ -2850,15 +3077,18 @@ final class CodexUsageReader {
         eventPattern: String,
         sessionMetaNeedle: Data,
         turnContextNeedle: Data,
+        threadSettingsNeedle: Data,
         tokenCountNeedle: Data,
         taskCompleteNeedle: Data,
         functionCallNeedle: Data,
         customToolCallNeedle: Data,
         modelNeedle: Data,
         providerNeedle: Data,
+        inferenceBoundaryNeedles: [Data],
+        modelOutputNeedles: [Data],
         fractionalFormatter: ISO8601DateFormatter,
         plainFormatter: ISO8601DateFormatter
-    ) -> (forkedFromId: String?, hasTokenEvents: Bool, tokenEventCount: Int, deltas: [SessionUsageDelta], toolCalls: [String: Int], skillLoads: [SkillLoadEvent])? {
+    ) -> (forkedFromId: String?, hasTokenEvents: Bool, tokenEventCount: Int, deltas: [SessionUsageDelta], inferenceSamples: [ModelInferenceSample], toolCalls: [String: Int], skillLoads: [SkillLoadEvent])? {
         let grepPath = "/usr/bin/grep"
         guard fileManager.isExecutableFile(atPath: grepPath) else { return nil }
 
@@ -2892,12 +3122,15 @@ final class CodexUsageReader {
         var buffer = data
         var forkedFromId: String?
         var activeModel: String?
+        var activeServiceTier: String?
+        var inferenceTracker = ModelInferenceCallTracker()
         var counterState = CodexTokenCounterState()
         var currentModel: String?
         var currentProvider: String?
         var sawTokenEvent = false
         var tokenEventCount = 0
         var deltas: [SessionUsageDelta] = []
+        var inferenceSamples: [ModelInferenceSample] = []
         var toolCalls: [String: Int] = [:]
         var skillLoads: [SkillLoadEvent] = []
         var pendingDurationDeltaIndex: Int?
@@ -2909,22 +3142,28 @@ final class CodexUsageReader {
                 lineData,
                 sessionMetaNeedle: sessionMetaNeedle,
                 turnContextNeedle: turnContextNeedle,
+                threadSettingsNeedle: threadSettingsNeedle,
                 tokenCountNeedle: tokenCountNeedle,
                 taskCompleteNeedle: taskCompleteNeedle,
                 functionCallNeedle: functionCallNeedle,
                 customToolCallNeedle: customToolCallNeedle,
                 modelNeedle: modelNeedle,
                 providerNeedle: providerNeedle,
+                inferenceBoundaryNeedles: inferenceBoundaryNeedles,
+                modelOutputNeedles: modelOutputNeedles,
                 fractionalFormatter: fractionalFormatter,
                 plainFormatter: plainFormatter,
                 forkedFromId: &forkedFromId,
                 activeModel: &activeModel,
+                activeServiceTier: &activeServiceTier,
+                inferenceTracker: &inferenceTracker,
                 counterState: &counterState,
                 currentModel: &currentModel,
                 currentProvider: &currentProvider,
                 sawTokenEvent: &sawTokenEvent,
                 tokenEventCount: &tokenEventCount,
                 deltas: &deltas,
+                inferenceSamples: &inferenceSamples,
                 toolCalls: &toolCalls,
                 skillLoads: &skillLoads,
                 pendingDurationDeltaIndex: &pendingDurationDeltaIndex
@@ -2936,65 +3175,82 @@ final class CodexUsageReader {
                 buffer,
                 sessionMetaNeedle: sessionMetaNeedle,
                 turnContextNeedle: turnContextNeedle,
+                threadSettingsNeedle: threadSettingsNeedle,
                 tokenCountNeedle: tokenCountNeedle,
                 taskCompleteNeedle: taskCompleteNeedle,
                 functionCallNeedle: functionCallNeedle,
                 customToolCallNeedle: customToolCallNeedle,
                 modelNeedle: modelNeedle,
                 providerNeedle: providerNeedle,
+                inferenceBoundaryNeedles: inferenceBoundaryNeedles,
+                modelOutputNeedles: modelOutputNeedles,
                 fractionalFormatter: fractionalFormatter,
                 plainFormatter: plainFormatter,
                 forkedFromId: &forkedFromId,
                 activeModel: &activeModel,
+                activeServiceTier: &activeServiceTier,
+                inferenceTracker: &inferenceTracker,
                 counterState: &counterState,
                 currentModel: &currentModel,
                 currentProvider: &currentProvider,
                 sawTokenEvent: &sawTokenEvent,
                 tokenEventCount: &tokenEventCount,
                 deltas: &deltas,
+                inferenceSamples: &inferenceSamples,
                 toolCalls: &toolCalls,
                 skillLoads: &skillLoads,
                 pendingDurationDeltaIndex: &pendingDurationDeltaIndex
             )
         }
 
-        return (forkedFromId, sawTokenEvent, tokenEventCount, deltas, toolCalls, skillLoads)
+        return (forkedFromId, sawTokenEvent, tokenEventCount, deltas, inferenceSamples, toolCalls, skillLoads)
     }
 
     private func processSessionLine(
         _ lineData: Data,
         sessionMetaNeedle: Data,
         turnContextNeedle: Data,
+        threadSettingsNeedle: Data,
         tokenCountNeedle: Data,
         taskCompleteNeedle: Data,
         functionCallNeedle: Data,
         customToolCallNeedle: Data,
         modelNeedle: Data,
         providerNeedle: Data,
+        inferenceBoundaryNeedles: [Data],
+        modelOutputNeedles: [Data],
         fractionalFormatter: ISO8601DateFormatter,
         plainFormatter: ISO8601DateFormatter,
         forkedFromId: inout String?,
         activeModel: inout String?,
+        activeServiceTier: inout String?,
+        inferenceTracker: inout ModelInferenceCallTracker,
         counterState: inout CodexTokenCounterState,
         currentModel: inout String?,
         currentProvider: inout String?,
         sawTokenEvent: inout Bool,
         tokenEventCount: inout Int,
         deltas: inout [SessionUsageDelta],
+        inferenceSamples: inout [ModelInferenceSample],
         toolCalls: inout [String: Int],
         skillLoads: inout [SkillLoadEvent],
         pendingDurationDeltaIndex: inout Int?
     ) {
         let isSessionMeta = lineData.range(of: sessionMetaNeedle) != nil
         let isTurnContext = lineData.range(of: turnContextNeedle) != nil
+        let isThreadSettings = lineData.range(of: threadSettingsNeedle) != nil
         let isTokenEvent = lineData.range(of: tokenCountNeedle) != nil
         let isTaskComplete = lineData.range(of: taskCompleteNeedle) != nil
         let isToolEvent = lineData.range(of: functionCallNeedle) != nil || lineData.range(of: customToolCallNeedle) != nil
         let hasModelHint = lineData.range(of: modelNeedle) != nil
         let hasProviderHint = lineData.range(of: providerNeedle) != nil
-        guard isSessionMeta || isTurnContext || isTokenEvent || isTaskComplete || isToolEvent || hasModelHint || hasProviderHint,
-              let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any]
-        else { return }
+        let mightBeInferenceBoundary = inferenceBoundaryNeedles.contains { lineData.range(of: $0) != nil }
+        let mightBeModelOutput = modelOutputNeedles.contains { lineData.range(of: $0) != nil }
+        guard isSessionMeta || isTurnContext || isThreadSettings || isTokenEvent || isTaskComplete || isToolEvent
+                || hasModelHint || hasProviderHint || mightBeInferenceBoundary || mightBeModelOutput else {
+            return
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { return }
 
         let payload = object["payload"] as? [String: Any] ?? [:]
         let payloadType = payload["type"] as? String
@@ -3006,8 +3262,34 @@ final class CodexUsageReader {
             return
         }
 
+        if payload["type"] as? String == "thread_settings_applied",
+           let settings = payload["thread_settings"] as? [String: Any] {
+            activeServiceTier = normalizedServiceTier(settings["service_tier"] as? String)
+            return
+        }
+
         if object["type"] as? String == "turn_context" {
             applyTurnContextModel(payload["model"] as? String, to: &activeModel)
+            if let timestamp = object["timestamp"] as? String,
+               let date = fractionalFormatter.date(from: timestamp) ?? plainFormatter.date(from: timestamp) {
+                inferenceTracker.applyTurnContext(
+                    model: payload["model"] as? String,
+                    effort: payload["effort"] as? String,
+                    at: date
+                )
+            }
+            return
+        }
+        if let payloadType,
+           modelOutputPayloadTypes.contains(payloadType) || payload["role"] as? String == "assistant" {
+            inferenceTracker.observeModelOutput()
+        }
+
+        if let payloadType,
+           inferenceBoundaryPayloadTypes.contains(payloadType),
+           let timestamp = object["timestamp"] as? String,
+           let date = fractionalFormatter.date(from: timestamp) ?? plainFormatter.date(from: timestamp) {
+            inferenceTracker.applyInputBoundary(at: date)
             return
         }
         if payloadType == "function_call" || payloadType == "custom_tool_call" {
@@ -3058,6 +3340,18 @@ final class CodexUsageReader {
         sawTokenEvent = true
         tokenEventCount += 1
 
+        let eventIdentity = CodexTokenEventIdentity(
+            cumulative: cumulativeSample,
+            lastUsage: lastUsageSample
+        )
+        if let inferenceSample = inferenceTracker.consumeTokenEvent(
+            at: date,
+            lastUsage: lastUsageSample,
+            eventIdentity: eventIdentity
+        ) {
+            inferenceSamples.append(inferenceSample)
+        }
+
         guard let delta = CodexTokenCounterNormalizer.consume(
             cumulative: cumulativeSample,
             lastUsage: lastUsageSample,
@@ -3069,10 +3363,8 @@ final class CodexUsageReader {
             model: activeModel ?? detectedModel ?? currentModel,
             modelProvider: detectedProvider ?? currentProvider,
             endToEndDurationMs: nil,
-            eventIdentity: CodexTokenEventIdentity(
-                cumulative: cumulativeSample,
-                lastUsage: lastUsageSample
-            )
+            serviceTier: activeServiceTier,
+            eventIdentity: eventIdentity
         ))
         pendingDurationDeltaIndex = deltas.count - 1
     }
@@ -3553,6 +3845,7 @@ private func tokenCounterSample(from usage: [String: Any]) -> CodexTokenCounterS
     CodexTokenCounterSample(
         inputTokens: int64Value(usage["input_tokens"]),
         cachedInputTokens: int64Value(usage["cached_input_tokens"]),
+        cacheWriteInputTokens: int64Value(usage["cache_write_input_tokens"]),
         outputTokens: int64Value(usage["output_tokens"]),
         reasoningOutputTokens: int64Value(usage["reasoning_output_tokens"]),
         totalTokens: int64Value(usage["total_tokens"])
@@ -3739,35 +4032,137 @@ func estimateStaticTokens(_ text: String) -> Int64 {
 private func modelTokenPrice(for model: String?) -> ModelTokenPrice {
     let normalized = (model ?? "").lowercased()
 
+    if normalized.contains("gpt-5.6-sol") || normalized == "gpt-5.6" {
+        return ModelTokenPrice(
+            model: "gpt-5.6-sol",
+            inputPerMillion: 5,
+            cachedInputPerMillion: 0.5,
+            outputPerMillion: 30,
+            cacheWriteInputPerMillion: 6.25,
+            fastModeMultiplier: 2,
+            longContextInputMultiplier: 2,
+            longContextOutputMultiplier: 1.5,
+            usesReferencePricing: false
+        )
+    }
+    if normalized.contains("gpt-5.6-terra") {
+        return ModelTokenPrice(
+            model: "gpt-5.6-terra",
+            inputPerMillion: 2,
+            cachedInputPerMillion: 0.2,
+            outputPerMillion: 12,
+            cacheWriteInputPerMillion: 2.5,
+            fastModeMultiplier: 2,
+            longContextInputMultiplier: 2,
+            longContextOutputMultiplier: 1.5,
+            usesReferencePricing: false
+        )
+    }
+    if normalized.contains("gpt-5.6-luna") {
+        return ModelTokenPrice(
+            model: "gpt-5.6-luna",
+            inputPerMillion: 0.2,
+            cachedInputPerMillion: 0.02,
+            outputPerMillion: 1.2,
+            cacheWriteInputPerMillion: 0.25,
+            fastModeMultiplier: 2,
+            longContextInputMultiplier: 2,
+            longContextOutputMultiplier: 1.5,
+            usesReferencePricing: false
+        )
+    }
     if normalized.contains("gpt-5.5-pro") {
-        return ModelTokenPrice(model: "gpt-5.5-pro", inputPerMillion: 30, cachedInputPerMillion: 30, outputPerMillion: 180)
+        return ModelTokenPrice(
+            model: "gpt-5.5-pro",
+            inputPerMillion: 30,
+            cachedInputPerMillion: 30,
+            outputPerMillion: 180,
+            longContextInputMultiplier: 2,
+            longContextOutputMultiplier: 1.5,
+            usesReferencePricing: false
+        )
     }
     if normalized.contains("gpt-5.5") || normalized == "chat-latest" {
-        return ModelTokenPrice(model: "gpt-5.5", inputPerMillion: 5, cachedInputPerMillion: 0.5, outputPerMillion: 30)
+        return ModelTokenPrice(
+            model: "gpt-5.5",
+            inputPerMillion: 5,
+            cachedInputPerMillion: 0.5,
+            outputPerMillion: 30,
+            fastModeMultiplier: 2.5,
+            longContextInputMultiplier: 2,
+            longContextOutputMultiplier: 1.5,
+            usesReferencePricing: false
+        )
     }
     if normalized.contains("gpt-5.4-mini") {
-        return ModelTokenPrice(model: "gpt-5.4-mini", inputPerMillion: 0.75, cachedInputPerMillion: 0.075, outputPerMillion: 4.5)
+        return ModelTokenPrice(
+            model: "gpt-5.4-mini",
+            inputPerMillion: 0.75,
+            cachedInputPerMillion: 0.075,
+            outputPerMillion: 4.5,
+            fastModeMultiplier: 2,
+            usesReferencePricing: false
+        )
     }
     if normalized.contains("gpt-5.4-nano") {
-        return ModelTokenPrice(model: "gpt-5.4-nano", inputPerMillion: 0.2, cachedInputPerMillion: 0.02, outputPerMillion: 1.25)
+        return ModelTokenPrice(model: "gpt-5.4-nano", inputPerMillion: 0.2, cachedInputPerMillion: 0.02, outputPerMillion: 1.25, usesReferencePricing: false)
     }
     if normalized.contains("gpt-5.4-pro") {
-        return ModelTokenPrice(model: "gpt-5.4-pro", inputPerMillion: 30, cachedInputPerMillion: 30, outputPerMillion: 180)
+        return ModelTokenPrice(
+            model: "gpt-5.4-pro",
+            inputPerMillion: 30,
+            cachedInputPerMillion: 30,
+            outputPerMillion: 180,
+            longContextInputMultiplier: 2,
+            longContextOutputMultiplier: 1.5,
+            usesReferencePricing: false
+        )
     }
     if normalized.contains("gpt-5.4") {
-        return ModelTokenPrice(model: "gpt-5.4", inputPerMillion: 2.5, cachedInputPerMillion: 0.25, outputPerMillion: 15)
+        return ModelTokenPrice(
+            model: "gpt-5.4",
+            inputPerMillion: 2.5,
+            cachedInputPerMillion: 0.25,
+            outputPerMillion: 15,
+            fastModeMultiplier: 2,
+            longContextInputMultiplier: 2,
+            longContextOutputMultiplier: 1.5,
+            usesReferencePricing: false
+        )
     }
-    if normalized.contains("gpt-5.3-codex")
-        || normalized.contains("gpt-5.2-codex")
+    if normalized.contains("gpt-5.3-codex-spark") {
+        return ModelTokenPrice(
+            model: "gpt-5.3-codex-spark",
+            inputPerMillion: 5,
+            cachedInputPerMillion: 0.5,
+            outputPerMillion: 30,
+            usesReferencePricing: true
+        )
+    }
+    if normalized.contains("gpt-5.3-codex") {
+        return ModelTokenPrice(
+            model: "gpt-5.3-codex",
+            inputPerMillion: 1.75,
+            cachedInputPerMillion: 0.175,
+            outputPerMillion: 14,
+            fastModeMultiplier: 2,
+            usesReferencePricing: false
+        )
+    }
+    if normalized.contains("gpt-5.2-codex")
         || normalized.contains("gpt-5.3-chat")
         || normalized.contains("gpt-5.2") {
-        return ModelTokenPrice(model: "gpt-5.2-codex", inputPerMillion: 1.75, cachedInputPerMillion: 0.175, outputPerMillion: 14)
+        return ModelTokenPrice(model: "gpt-5.2-codex", inputPerMillion: 1.75, cachedInputPerMillion: 0.175, outputPerMillion: 14, usesReferencePricing: false)
     }
     if normalized.contains("gpt-5-codex") || normalized == "gpt-5" {
-        return ModelTokenPrice(model: "gpt-5", inputPerMillion: 1.25, cachedInputPerMillion: 0.125, outputPerMillion: 10)
+        return ModelTokenPrice(model: "gpt-5", inputPerMillion: 1.25, cachedInputPerMillion: 0.125, outputPerMillion: 10, usesReferencePricing: false)
     }
 
-    return ModelTokenPrice(model: "gpt-5.5", inputPerMillion: 5, cachedInputPerMillion: 0.5, outputPerMillion: 30)
+    return ModelTokenPrice(model: "gpt-5.5", inputPerMillion: 5, cachedInputPerMillion: 0.5, outputPerMillion: 30, usesReferencePricing: true)
+}
+
+func modelUsageUsesReferencePricing(_ model: String?) -> Bool {
+    modelUsageTokenPrice(for: model).usesReferencePricing
 }
 
 func modelUsageTokenPrice(for model: String?) -> ModelTokenPrice {
@@ -3809,7 +4204,8 @@ func modelUsageTokenPrice(for model: String?) -> ModelTokenPrice {
     if normalized.contains("haiku") {
         return ModelTokenPrice(model: "claude-haiku", inputPerMillion: 0.8, cachedInputPerMillion: 0.08, outputPerMillion: 4)
     }
-    if normalized.contains("gpt-5.5-pro") || normalized.contains("gpt-5.5") || normalized == "chat-latest"
+    if normalized.contains("gpt-5.6")
+        || normalized.contains("gpt-5.5-pro") || normalized.contains("gpt-5.5") || normalized == "chat-latest"
         || normalized.contains("gpt-5.4-mini") || normalized.contains("gpt-5.4-nano")
         || normalized.contains("gpt-5.4-pro") || normalized.contains("gpt-5.4")
         || normalized.contains("gpt-5.3-codex") || normalized.contains("gpt-5.2-codex")
@@ -3819,7 +4215,13 @@ func modelUsageTokenPrice(for model: String?) -> ModelTokenPrice {
     if normalized.contains("github-copilot") || normalized.contains("copilot") {
         return ModelTokenPrice(model: "copilot", inputPerMillion: 2.5, cachedInputPerMillion: 0.25, outputPerMillion: 15)
     }
-    return ModelTokenPrice(model: "unknown", inputPerMillion: 0, cachedInputPerMillion: 0, outputPerMillion: 0)
+    return ModelTokenPrice(
+        model: "unknown",
+        inputPerMillion: 0,
+        cachedInputPerMillion: 0,
+        outputPerMillion: 0,
+        usesReferencePricing: true
+    )
 }
 
 func estimatedModelUsageCost(tokens: TokenBreakdown, price: ModelTokenPrice) -> Double {
@@ -3844,11 +4246,123 @@ func resolvedModelUsageName(turnContextModel: String?, threadModel: String?) -> 
     normalizedModelUsageName(turnContextModel) ?? normalizedModelUsageName(threadModel)
 }
 
-private func estimatedCostUSD(tokens: TokenBreakdown, price: ModelTokenPrice) -> Double {
-    let uncachedInputCost = Double(tokens.uncachedInputTokens) / 1_000_000 * price.inputPerMillion
-    let cachedInputCost = Double(tokens.billableCachedInputTokens) / 1_000_000 * price.cachedInputPerMillion
-    let outputCost = Double(max(tokens.outputTokens, 0)) / 1_000_000 * price.outputPerMillion
-    return uncachedInputCost + cachedInputCost + outputCost
+private func normalizedServiceTier(_ serviceTier: String?) -> String? {
+    guard let serviceTier else { return nil }
+    let normalized = serviceTier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return normalized.isEmpty ? nil : normalized
+}
+
+private func isFastServiceTier(_ serviceTier: String?) -> Bool {
+    let normalized = normalizedServiceTier(serviceTier)
+    return normalized == "priority" || normalized == "fast"
+}
+
+private func estimatedCostUSD(
+    tokens: TokenBreakdown,
+    price: ModelTokenPrice,
+    serviceTier: String? = nil
+) -> Double {
+    let usesLongContextPricing = tokens.inputTokens > 272_000
+        && price.longContextInputMultiplier != nil
+        && price.longContextOutputMultiplier != nil
+    let inputMultiplier: Double
+    let outputMultiplier: Double
+    if usesLongContextPricing {
+        // Fast mode does not support long-context requests, so the published
+        // long-context rates are the only applicable API-equivalent basis.
+        inputMultiplier = price.longContextInputMultiplier ?? 1
+        outputMultiplier = price.longContextOutputMultiplier ?? 1
+    } else if isFastServiceTier(serviceTier), let fastModeMultiplier = price.fastModeMultiplier {
+        inputMultiplier = fastModeMultiplier
+        outputMultiplier = fastModeMultiplier
+    } else {
+        inputMultiplier = 1
+        outputMultiplier = 1
+    }
+
+    let uncachedInputCost = Double(tokens.ordinaryUncachedInputTokens) / 1_000_000
+        * price.inputPerMillion * inputMultiplier
+    let cachedInputCost = Double(tokens.billableCachedInputTokens) / 1_000_000
+        * price.cachedInputPerMillion * inputMultiplier
+    let cacheWriteInputCost = Double(tokens.billableCacheWriteInputTokens) / 1_000_000
+        * price.cacheWriteInputPerMillion * inputMultiplier
+    let outputCost = Double(max(tokens.outputTokens, 0)) / 1_000_000
+        * price.outputPerMillion * outputMultiplier
+    return uncachedInputCost + cachedInputCost + cacheWriteInputCost + outputCost
+}
+
+private enum ModelPricingSelfTest {
+    static func run() -> Bool {
+        var failures: [String] = []
+        func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+            if !condition() { failures.append(message) }
+        }
+        func nearlyEqual(_ lhs: Double, _ rhs: Double) -> Bool {
+            abs(lhs - rhs) < 0.000_001
+        }
+
+        let sampleTokens = TokenBreakdown(
+            inputTokens: 100_000,
+            cachedInputTokens: 40_000,
+            outputTokens: 10_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 110_000
+        )
+        let sol = modelTokenPrice(for: "gpt-5.6")
+        let terra = modelTokenPrice(for: "gpt-5.6-terra-2026-02-16")
+        let luna = modelTokenPrice(for: "GPT-5.6-LUNA")
+        let gpt55 = modelTokenPrice(for: "gpt-5.5")
+        let gpt54 = modelTokenPrice(for: "gpt-5.4")
+        let gpt54Mini = modelTokenPrice(for: "gpt-5.4-mini")
+        let gpt53Codex = modelTokenPrice(for: "gpt-5.3-codex")
+        let spark = modelTokenPrice(for: "gpt-5.3-codex-spark")
+
+        expect(sol.model == "gpt-5.6-sol", "gpt-5.6 should resolve to gpt-5.6-sol")
+        expect(!sol.usesReferencePricing, "gpt-5.6 should use an explicit price")
+        expect(terra.model == "gpt-5.6-terra", "terra snapshots should preserve the terra price")
+        expect(luna.model == "gpt-5.6-luna", "luna matching should be case-insensitive")
+        expect(nearlyEqual(estimatedCostUSD(tokens: sampleTokens, price: sol), 0.62), "Sol cached input estimate should use the split rates")
+        expect(nearlyEqual(estimatedCostUSD(tokens: sampleTokens, price: terra), 0.248), "Terra should use the official standard API rates")
+        expect(nearlyEqual(estimatedCostUSD(tokens: sampleTokens, price: luna), 0.0248), "Luna should use the official standard API rates")
+        expect(nearlyEqual(gpt55.inputPerMillion, 5) && nearlyEqual(gpt55.cachedInputPerMillion, 0.5) && nearlyEqual(gpt55.outputPerMillion, 30), "GPT-5.5 should use the official standard API rates")
+        expect(nearlyEqual(gpt54.inputPerMillion, 2.5) && nearlyEqual(gpt54.cachedInputPerMillion, 0.25) && nearlyEqual(gpt54.outputPerMillion, 15), "GPT-5.4 should use the official standard API rates")
+        expect(nearlyEqual(gpt54Mini.inputPerMillion, 0.75) && nearlyEqual(gpt54Mini.cachedInputPerMillion, 0.075) && nearlyEqual(gpt54Mini.outputPerMillion, 4.5), "GPT-5.4 mini should use the official standard API rates")
+        expect(nearlyEqual(gpt53Codex.inputPerMillion, 1.75) && nearlyEqual(gpt53Codex.cachedInputPerMillion, 0.175) && nearlyEqual(gpt53Codex.outputPerMillion, 14), "GPT-5.3 Codex should use its explicit API rates")
+        expect(spark.model == "gpt-5.3-codex-spark" && spark.usesReferencePricing, "Codex Spark should remain reference-priced until official rates are final")
+
+        let cacheWriteTokens = TokenBreakdown(
+            inputTokens: 100_000,
+            cachedInputTokens: 40_000,
+            cacheWriteInputTokens: 10_000,
+            outputTokens: 10_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 110_000
+        )
+        expect(nearlyEqual(estimatedCostUSD(tokens: cacheWriteTokens, price: sol), 0.6325), "GPT-5.6 cache writes should use the 1.25x write rate")
+        expect(nearlyEqual(estimatedCostUSD(tokens: cacheWriteTokens, price: sol, serviceTier: "priority"), 1.265), "GPT-5.6 Fast mode should use the published 2x API rates")
+        expect(nearlyEqual(estimatedCostUSD(tokens: cacheWriteTokens, price: gpt55, serviceTier: "fast"), 1.55), "GPT-5.5 Fast mode should use the published 2.5x API rates")
+
+        let longContextTokens = TokenBreakdown(
+            inputTokens: 300_000,
+            cachedInputTokens: 100_000,
+            cacheWriteInputTokens: 100_000,
+            outputTokens: 100_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 400_000
+        )
+        expect(nearlyEqual(estimatedCostUSD(tokens: longContextTokens, price: sol), 6.85), "GPT-5.6 long context should use 2x input and 1.5x output rates")
+        expect(isFastServiceTier("priority") && isFastServiceTier("FAST") && !isFastServiceTier("default"), "service tier normalization should distinguish Fast mode")
+        expect(!modelUsageUsesReferencePricing("gpt-5.6-luna"), "known GPT-5.6 models should not use reference pricing")
+        expect(modelUsageUsesReferencePricing("gpt-5.3-codex-spark"), "Codex Spark should not inherit GPT-5.3 Codex pricing")
+        expect(modelUsageUsesReferencePricing("future-model"), "unknown models should retain reference pricing")
+
+        if failures.isEmpty {
+            print("model pricing self-test passed")
+            return true
+        }
+        failures.forEach { print("model pricing self-test failed: \($0)") }
+        return false
+    }
 }
 
 private func normalizedModelName(_ model: String?, fallback: String) -> String {
@@ -4434,6 +4948,7 @@ enum DashboardTab: String, CaseIterable, Equatable, Identifiable {
     case leadership
     case usage
     case models
+    case inference
     case projects
     case skills
 
@@ -4758,6 +5273,13 @@ struct UsageWidgetView: View {
             )
         case .models:
             ModelUsagePanel(modelUsage: snapshot.local?.modelUsage ?? .empty, language: language)
+        case .inference:
+            TodayInferencePerformanceCard(
+                history: snapshot.local?.inferencePerformance,
+                runtimeScope: store.selectedRuntimeScope,
+                language: language
+            )
+            .frame(height: 368)
         case .projects:
             ProjectBoardPanel(
                 projectBoard: snapshot.local?.projectBoard,
@@ -4846,6 +5368,15 @@ struct UsageWidgetView: View {
         case .models:
             let count = snapshot.local?.modelUsage.today.count ?? 0
             return language.text("今日 \(count) 个模型", "\(count) models today")
+        case .inference:
+            guard let history = snapshot.local?.inferencePerformance else {
+                return language.text("正在建立记录", "Building history")
+            }
+            let groupCount = history.twentyEightDays?.groups.count
+                ?? history.sevenDays?.groups.count
+                ?? history.today?.groups.count
+                ?? 0
+            return language.text("\(groupCount) 组合 · 近 28 日", "\(groupCount) combinations · 28 days")
         case .projects:
             let activeCount = snapshot.local?.projectBoard?.recentProjects.count ?? 0
             let totalCount = snapshot.local?.projectBoard?.allProjects.count ?? 0
@@ -5891,7 +6422,10 @@ struct DashboardTabSwitch: View {
                 )
         )
         .fixedSize(horizontal: true, vertical: false)
-        .help(language.text("切换今日任务、AI 领导力、用量趋势和项目排行", "Switch between tasks, AI leadership, usage, and project rankings"))
+        .help(language.text(
+            "切换今日任务、AI 领导力、用量趋势、推理性能、项目排行和 Skill",
+            "Switch between tasks, AI leadership, usage, inference performance, projects, and skills"
+        ))
         .accessibilityElement(children: .contain)
     }
 }
@@ -8188,7 +8722,8 @@ private let subscriptionMilestones: [SubscriptionMilestone] = [
     SubscriptionMilestone(id: "pro200", title: "Pro200", amountUSD: 200)
 ]
 
-// Used only for the full-quota monthly ceiling. Actual usage still uses per-session model prices and token splits.
+// Used only as a stable monthly reference ceiling. Actual usage still uses
+// per-request model, service-tier, context-length, cache-write, and token splits.
 private let quotaValueDailyTokenLimit: Double = 200_000_000
 private let quotaValueBillingDays: Double = 30
 private let quotaValueUncachedInputShare = 0.30
@@ -8212,6 +8747,10 @@ struct WoolProgressCard: View {
         comparisonAvailable ? (usage?.estimatedCostUSD ?? 0) : 0
     }
 
+    private var usesReferencePricing: Bool {
+        usage?.usesReferencePricing == true
+    }
+
     private var maxValue: Double {
         max(quotaValueMonthlyMaxUSD, subscriptionMilestones.map(\.amountUSD).max() ?? 200)
     }
@@ -8232,9 +8771,19 @@ struct WoolProgressCard: View {
                 Text(language.text("羊毛进度", "Value progress"))
                     .font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 8)
-                Text(comparisonAvailable ? formatUSD(usage?.estimatedCostUSD) : "--")
+                Text(
+                    comparisonAvailable
+                        ? (usesReferencePricing ? "≈" : "") + formatUSD(usage?.estimatedCostUSD)
+                        : "--"
+                )
                     .font(.system(size: 16, weight: .bold, design: .rounded))
                     .monospacedDigit()
+                    .help(usesReferencePricing
+                        ? language.text(
+                            "包含尚无官方价格的模型；相关用量按 GPT-5.5 参考价折算",
+                            "Includes models without official pricing; those tokens use the GPT-5.5 reference rate"
+                        )
+                        : language.text("按对应模型的官方 API 价格估算", "Estimated with each model's official API price"))
                 Text("/ \(formatCompactUSD(maxValue))")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -8260,7 +8809,7 @@ struct WoolProgressCard: View {
                     }
                 }
                 Spacer(minLength: 4)
-                Text("\(language.text("满额", "Cap")) \(formatCompactUSD(maxValue))")
+                Text("\(language.text("参考上限", "Reference ceiling")) \(formatCompactUSD(maxValue))")
                     .font(.system(size: 8.5, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
@@ -8484,16 +9033,18 @@ struct ChartTooltipView: View {
         .padding(.horizontal, compact ? 8 : 9)
         .padding(.vertical, compact ? 6 : 8)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(
-                    prefersOpaqueSurface
-                        ? FixedVisualPalette.tooltipFill(colorScheme)
-                        : FixedVisualPalette.cardFill(colorScheme, elevated: true)
-                )
-                .overlay(
+            ZStack {
+                if prefersOpaqueSurface {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(FixedVisualPalette.cardStroke(colorScheme, elevated: true), lineWidth: 0.9)
-                )
+                        .fill(.ultraThickMaterial)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(FixedVisualPalette.controlSelectedFill(colorScheme))
+                }
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(FixedVisualPalette.cardFill(colorScheme, elevated: true))
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(FixedVisualPalette.cardStroke(colorScheme, elevated: true), lineWidth: 0.9)
+            }
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.26 : 0.12), radius: 10, x: 0, y: 5)
         )
         .allowsHitTesting(false)
@@ -8877,6 +9428,10 @@ struct ModelUsageAreaChartCard: View {
         }
     }
 
+    private var usesReferencePricing: Bool {
+        series.contains(where: \.usesReferencePricing)
+    }
+
     var body: some View {
         DashboardCard {
             VStack(alignment: .leading, spacing: dashboardCardContentSpacing) {
@@ -8905,7 +9460,10 @@ struct ModelUsageAreaChartCard: View {
                         Picker("", selection: $metric) {
                             Text(language.text("Token", "Tokens"))
                                 .tag(UsageTrendMetric.tokens)
-                            Text(language.text("估算费用", "Est. cost"))
+                            Text(language.text(
+                                usesReferencePricing ? "参考费用" : "估算费用",
+                                usesReferencePricing ? "Ref. cost" : "Est. cost"
+                            ))
                                 .tag(UsageTrendMetric.estimatedCostUSD)
                         }
                         .labelsHidden()
@@ -8971,6 +9529,12 @@ struct ModelUsageAreaChartCard: View {
 
     private var metricHelp: String {
         if costAvailable {
+            if usesReferencePricing {
+                return language.text(
+                    "部分模型没有独立价格，费用按 GPT-5.5 价格作参考折算；不代表官方账单。",
+                    "Some models have no dedicated price, so cost uses GPT-5.5 pricing as a reference; this is not an official bill."
+                )
+            }
             return language.text(
                 "切换每日 token 与 API 等效估算费用；费用不代表官方账单。",
                 "Switch between daily tokens and API-equivalent estimated cost; this is not an official bill."
@@ -9760,7 +10324,6 @@ struct ModelActivityOverviewCard: View {
     let trend: UsageTrend
     let language: WidgetLanguage
     let window: UsageTrendWindow
-    @Environment(\.visualTokens) private var visualTokens
 
     private var visibleBuckets: [UsageDayBucket] {
         ModelUsageAreaSeriesBuilder.dateBuckets(from: trend, window: window)
@@ -9807,7 +10370,7 @@ struct ModelActivityOverviewCard: View {
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: dashboardListRowSpacing) {
                     activityRow(
                         title: language.text("用量最高模型", "Top model"),
                         value: topModelSeries.map { modelUsageLabel($0.model, language: language) }
@@ -9856,11 +10419,10 @@ struct ModelActivityOverviewCard: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(dashboardRowPadding)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(visualTokens.data.zero.color.opacity(0.32))
+            RoundedRectangle(cornerRadius: dashboardRowCornerRadius, style: .continuous)
+                .fill(FixedVisualPalette.surfaceTrack.opacity(0.42))
         )
     }
 }
@@ -10507,15 +11069,21 @@ struct DashboardCard<Content: View>: View {
 struct DashboardCardHeader<Trailing: View>: View {
     let title: String
     let systemName: String
+    let helpTitle: String?
+    let helpText: String?
     let trailing: Trailing
 
     init(
         title: String,
         systemName: String,
+        helpTitle: String? = nil,
+        helpText: String? = nil,
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.title = title
         self.systemName = systemName
+        self.helpTitle = helpTitle
+        self.helpText = helpText
         self.trailing = trailing()
     }
 
@@ -10529,10 +11097,70 @@ struct DashboardCardHeader<Trailing: View>: View {
                 .font(.system(size: dashboardCardTitleSize, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+            if let helpText {
+                DashboardCardHelpButton(
+                    title: helpTitle ?? title,
+                    helpText: helpText
+                )
+            }
             Spacer(minLength: dashboardCardHeaderSpacing)
             trailing
         }
         .frame(height: dashboardCardHeaderHeight, alignment: .center)
+    }
+}
+
+private struct DashboardCardHelpButton: View {
+    let title: String
+    let helpText: String
+
+    @State private var isHovered = false
+    @State private var isPinned = false
+
+    private var isPresented: Binding<Bool> {
+        Binding(
+            get: { isHovered || isPinned },
+            set: { newValue in
+                guard !newValue else { return }
+                isHovered = false
+                isPinned = false
+            }
+        )
+    }
+
+    var body: some View {
+        Button {
+            isPinned.toggle()
+        } label: {
+            Label(title, systemImage: isPinned ? "info.circle.fill" : "info.circle")
+                .labelStyle(.iconOnly)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(isPinned ? .secondary : .tertiary)
+                .frame(width: dashboardHelpButtonSize, height: dashboardCardHeaderHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .popover(
+            isPresented: isPresented,
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .top
+        ) {
+            VStack(alignment: .leading, spacing: dashboardHelpPopoverSpacing) {
+                Label(title, systemImage: "info.circle.fill")
+                    .font(.system(size: dashboardCardTitleSize, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                Text(helpText)
+                    .font(.system(size: dashboardHelpBodySize, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(width: dashboardHelpPopoverWidth, alignment: .leading)
+            .padding(dashboardHelpPopoverPadding)
+        }
+        .accessibilityLabel(title)
+        .accessibilityHint(helpText)
     }
 }
 
@@ -10950,12 +11578,6 @@ enum FixedVisualPalette {
         return Color.white.opacity(elevated ? 0.680 : 0.520)
     }
 
-    static func tooltipFill(_ colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color.black.opacity(0.41)
-            : Color.white.opacity(0.46)
-    }
-
     static func leadershipPlaqueFill(_ colorScheme: ColorScheme) -> Color {
         Color.black.opacity(colorScheme == .dark ? 0.58 : 0.52)
     }
@@ -11016,6 +11638,11 @@ private let dashboardTabHorizontalPadding: CGFloat = 8
 private let dashboardCardIconSize: CGFloat = 12
 private let dashboardCardIconFrame: CGFloat = 18
 private let dashboardCardTitleSize: CGFloat = 11
+private let dashboardHelpButtonSize: CGFloat = 18
+private let dashboardHelpPopoverWidth: CGFloat = 320
+private let dashboardHelpPopoverPadding: CGFloat = 12
+private let dashboardHelpPopoverSpacing: CGFloat = 8
+private let dashboardHelpBodySize: CGFloat = 10
 private let dashboardListRowSpacing: CGFloat = 6
 private let dashboardRowPadding: CGFloat = 7
 private let dashboardRowCornerRadius: CGFloat = 8
@@ -11158,6 +11785,8 @@ private func localizedDashboardTitle(_ tab: DashboardTab, language: WidgetLangua
         return language.text("用量趋势", "Usage trend")
     case .models:
         return language.text("模型用量", "Model usage")
+    case .inference:
+        return language.text("推理性能", "Inference performance")
     case .projects:
         return language.text("项目排行", "Project ranking")
     case .skills:
@@ -11175,6 +11804,8 @@ private func localizedDashboardTabLabel(_ tab: DashboardTab, language: WidgetLan
         return language.text("用量趋势", "Usage")
     case .models:
         return language.text("模型用量", "Models")
+    case .inference:
+        return language.text("推理性能", "Inference")
     case .projects:
         return language.text("项目排行", "Projects")
     case .skills:
@@ -11192,6 +11823,8 @@ private func dashboardTabIcon(_ tab: DashboardTab) -> String {
         return "calendar"
     case .models:
         return "cpu"
+    case .inference:
+        return "gauge.with.dots.needle.50percent"
     case .projects:
         return "folder"
     case .skills:
@@ -12742,8 +13375,16 @@ struct codexUMain {
             exit(CodexTokenCounterNormalizerSelfTest.run() ? 0 : 1)
         }
 
+        if CommandLine.arguments.contains("--self-test-model-pricing") {
+            exit(ModelPricingSelfTest.run() ? 0 : 1)
+        }
+
         if CommandLine.arguments.contains("--self-test-model-usage-trend") {
             exit(ModelUsageTrendSelfTest.run() ? 0 : 1)
+        }
+
+        if CommandLine.arguments.contains("--self-test-model-inference-performance") {
+            exit(ModelInferencePerformanceSelfTest.run() ? 0 : 1)
         }
 
         if CommandLine.arguments.contains("--self-test-app-server-pipe") {

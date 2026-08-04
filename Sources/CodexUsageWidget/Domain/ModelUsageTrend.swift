@@ -78,6 +78,7 @@ struct ModelUsageAreaSeries: Identifiable, Equatable, Codable {
     let activeDayCount: Int
     let sourceQuality: UsageSourceQuality
     let costAvailable: Bool
+    let usesReferencePricing: Bool
 }
 
 enum ModelUsageAreaSeriesBuilder {
@@ -224,15 +225,19 @@ enum ModelUsageAreaSeriesBuilder {
         let lookup = trends.reduce(into: [String: UsageDayBucket]()) { result, trend in
             for bucket in trend.dayBuckets {
                 var usage = result[bucket.id]?.usage ?? .zero
-                usage.add(tokens: bucket.usage.tokens, costUSD: bucket.usage.estimatedCostUSD)
-                let costAvailable = (result[bucket.id]?.costAvailable ?? true)
-                    && (bucket.costAvailable ?? true)
+                usage.add(
+                    tokens: bucket.usage.tokens,
+                    costUSD: bucket.usage.estimatedCostUSD,
+                    usesReferencePricing: bucket.usage.usesReferencePricing
+                )
+                let bucketCostAvailable = (result[bucket.id]?.costAvailable ?? costAvailable)
+                    && (bucket.costAvailable ?? costAvailable)
                 result[bucket.id] = UsageDayBucket(
                     id: bucket.id,
                     date: bucket.date,
                     usage: usage,
                     sourceQuality: sourceQuality,
-                    costAvailable: costAvailable
+                    costAvailable: bucketCostAvailable
                 )
             }
         }
@@ -254,7 +259,13 @@ enum ModelUsageAreaSeriesBuilder {
             dayBuckets: buckets,
             activeDayCount: buckets.filter { $0.tokens > 0 }.count,
             sourceQuality: sourceQuality,
-            costAvailable: costAvailable
+            costAvailable: costAvailable,
+            usesReferencePricing: sourceQuality == .detailed
+                && costAvailable
+                && trends.contains { trend in
+                    modelUsageUsesReferencePricing(trend.model)
+                        || trend.dayBuckets.contains { $0.usage.usesReferencePricing }
+                }
         )
     }
 }
@@ -289,7 +300,11 @@ enum ModelUsageTrendSelfTest {
 
         func aggregateUsage(_ buckets: [UsageDayBucket]) -> PricedTokenUsage {
             buckets.reduce(into: PricedTokenUsage.zero) { result, bucket in
-                result.add(tokens: bucket.usage.tokens, costUSD: bucket.usage.estimatedCostUSD)
+                result.add(
+                    tokens: bucket.usage.tokens,
+                    costUSD: bucket.usage.estimatedCostUSD,
+                    usesReferencePricing: bucket.usage.usesReferencePricing
+                )
             }
         }
 
@@ -400,6 +415,7 @@ enum ModelUsageTrendSelfTest {
         expect(capped.last?.dayBuckets.first?.tokens == 3, "other-models should sum the daily token buckets")
         expect(capped.allSatisfy { $0.dayBuckets.count == dateBuckets.count }, "all series should share one date axis")
         expect(capped.allSatisfy(\.costAvailable), "detailed series should expose estimated cost")
+        expect(capped.allSatisfy(\.usesReferencePricing), "unknown model prices should be marked as reference pricing")
         for dayIndex in dateBuckets.indices {
             let seriesTokens = capped.reduce(Int64(0)) { result, series in
                 result + series.dayBuckets[dayIndex].tokens
@@ -471,6 +487,16 @@ enum ModelUsageTrendSelfTest {
             sourceQuality: .approximate
         )
         expect(approximate.first?.costAvailable == false, "approximate series should disable cost mode")
+        expect(approximate.first?.usesReferencePricing == false, "disabled cost mode should not advertise reference pricing")
+
+        let catalogPriced = ModelUsageAreaSeriesBuilder.build(
+            modelTrends: [trend(model: "gpt-5.5", index: 0)],
+            dateBuckets: dateBuckets,
+            sourceQuality: .detailed
+        )
+        expect(catalogPriced.first?.usesReferencePricing == false, "catalog-priced models should not be marked as reference pricing")
+        expect(!modelUsageUsesReferencePricing("gpt-5.6-luna"), "known GPT-5.6 models should use their explicit price")
+        expect(!modelUsageUsesReferencePricing("gpt-5.5"), "catalog-priced models should retain their explicit price basis")
 
         let incompleteCostTrend = UsageTrend(
             dayBuckets: overallBuckets,

@@ -249,6 +249,26 @@ enum MimoCodeRuntimeProviderSelfTest {
             "Skill directory should resolve to its SKILL.md"
         )
         try expect((skill.staticTokenEstimate ?? 0) > 0, "readable Skill file should receive a static token estimate")
+
+        let inference = try unwrap(
+            local.inferencePerformance?.today,
+            "Mimo messages should produce inference performance with or without an explicit effort"
+        )
+        let inferenceGroup = try unwrap(
+            inference.groups.first { $0.model == "mimo-v2.5" && $0.effort == "high" },
+            "Mimo inference performance should group by model and inference effort"
+        )
+        try expect(inference.totalCallCount == 3, "messages without inference effort must remain visible")
+        try expect(
+            inference.groups.contains { $0.model == "gpt-5.4" && $0.effort == modelInferenceUnspecifiedEffort },
+            "missing inference effort should use the unspecified group"
+        )
+        try expect(
+            inference.groups.contains { $0.model == "claude-sonnet" && $0.effort == modelInferenceUnspecifiedEffort },
+            "native continuation calls without inference effort should remain visible"
+        )
+        try expect(approximatelyEqual(inferenceGroup.p50DurationSeconds, 10), "Mimo duration should use message creation to completion")
+        try expect(approximatelyEqual(inferenceGroup.effectiveOutputTokensPerSecond, 40), "Mimo throughput should use output tokens over duration")
     }
 
     private static func testPeriodCostCoverage(root: URL) throws {
@@ -429,7 +449,8 @@ enum MimoCodeRuntimeProviderSelfTest {
             reasoning: 100,
             model: "mimo-v2.5",
             provider: "MimoCode",
-            completedAt: nowMilliseconds - 50_000
+            completedAt: nowMilliseconds - 50_000,
+            inferenceEffort: "high"
         )
         let childMessage = tokenMessageJSON(
             total: 2_000,
@@ -761,11 +782,13 @@ enum MimoCodeRuntimeProviderSelfTest {
         model: String,
         provider: String,
         completedAt: Int64,
-        recordedCost: Double? = nil
+        recordedCost: Double? = nil,
+        inferenceEffort: String? = nil
     ) -> String {
         let costField = recordedCost.map { ",\"cost\":\($0)" } ?? ""
+        let effortField = inferenceEffort.map { ",\"variant\":\(jsonString($0))" } ?? ""
         return """
-        {"role":"assistant","tokens":{"total":\(total),"input":\(input),"output":\(output),"reasoning":\(reasoning),"cache":{"read":\(cached)}},"modelID":\(jsonString(model)),"providerID":\(jsonString(provider)),"time":{"completed":\(completedAt)}\(costField)}
+        {"role":"assistant","tokens":{"total":\(total),"input":\(input),"output":\(output),"reasoning":\(reasoning),"cache":{"read":\(cached)}},"modelID":\(jsonString(model)),"providerID":\(jsonString(provider)),"time":{"completed":\(completedAt)}\(costField)\(effortField)}
         """
     }
 
@@ -794,17 +817,14 @@ enum MimoCodeRuntimeProviderSelfTest {
         }
 
         let process = Process()
-        let standardError = Pipe()
         process.executableURL = sqlite
         process.arguments = [url.path, sql]
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = standardError
+        process.standardError = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            let data = standardError.fileHandleForReading.readDataToEndOfFile()
-            let detail = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            throw SelfTestFailure("fixture SQLite failed (\(process.terminationStatus)): \(detail)")
+            throw SelfTestFailure("fixture SQLite failed (\(process.terminationStatus))")
         }
     }
 

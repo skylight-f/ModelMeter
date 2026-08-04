@@ -96,6 +96,10 @@ enum LeadershipModelSelfTest {
             now: now,
             calendar: calendar
         )
+        let commandRadiusHandlesMissingRank = LeadershipCommandRadiusLayout.ringCount(for: 0) == 0
+            && LeadershipCommandRadiusLayout.visibleNodeCount(agentCount: 1, ringCount: 0) == 0
+            && LeadershipCommandRadiusLayout.visibleNodeCount(agentCount: 12, ringCount: 3) == 12
+            && LeadershipCommandRadiusLayout.visibleNodeCount(agentCount: 13, ringCount: 3) == 12
 
         let checks: [(String, Bool)] = [
             ("one-day score exists", oneDayScore != nil),
@@ -113,7 +117,8 @@ enum LeadershipModelSelfTest {
             ("confidence separate", confidenceSeparate),
             ("MimoCode reader", mimoLeadershipReaderCorrect),
             ("MimoCode legacy schema", mimoLegacySchemaCorrect),
-            ("MimoCode import exclusion", mimoImportExclusionCorrect)
+            ("MimoCode import exclusion", mimoImportExclusionCorrect),
+            ("command radius missing rank", commandRadiusHandlesMissingRank)
         ]
         let failedChecks = checks.filter { !$0.1 }.map(\.0)
         let passed = failedChecks.isEmpty

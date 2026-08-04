@@ -4,7 +4,7 @@
 
 ## 项目边界
 
-codexU 是本地 macOS 桌面小组件，用于查看 Codex 额度、用量、趋势和任务状态。
+codexU 是本地 macOS 桌面小组件，并包含独立的 Windows 桌面实现，用于查看 Codex 额度、用量、趋势和任务状态。
 
 必须保持：
 
@@ -27,6 +27,7 @@ codexU 是本地 macOS 桌面小组件，用于查看 Codex 额度、用量、�
 ## 代码结构
 
 - 主实现：`Sources/CodexUsageWidget/main.swift`
+- Windows 实现：`windows/`（Rust + Tauri，独立于 macOS 主实现）
 - 资源与版本：`Resources/`
 - 构建与发布：`Makefile`、`scripts/`
 - 设计和产品文档：`docs/`
@@ -87,7 +88,24 @@ git diff --check
 - 代码改动后运行 `make build`。
 - 数据读取或聚合逻辑改动后运行 `make probe` 或 `--dump-json`。
 - UI 改动后启动本地 app 进行人工检查。
+- Windows Dashboard UI 改动后，先运行原生视觉 workflow preflight；需要证明真实窗口行为时，再运行 coverage 测试或完整采集。采集窗口必须保持最大化、non-activating、保留用户当前前台窗口，并作为 tool window 排除在任务栏和 Alt-Tab 之外。
 - 文档-only 改动至少运行 `git diff --check`。
+
+Windows 原生视觉验收的最小入口（从仓库根目录运行）：
+
+```powershell
+# 只验证依赖、窗口策略、表面契约和脚本语法；不构建、不启动 app
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\Capture-NativeVisuals.ps1 -PreflightOnly
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\tests\Test-NativeVisualCaptureWorkflow.ps1
+
+# 构建并启动真实 Tauri 窗口，覆盖各 Dashboard surface 并确认进程清理
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\tests\Test-NativeVisualCaptureCoverage.ps1
+
+# 正式采集并逐张人工检查本次生成的截图
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\Capture-NativeVisuals.ps1
+```
+
+Windows 原生采集使用真实 exact HWND 和当前屏幕/DPI，不用浏览器 mock、fixture、pixel baseline 或 Computer Use 代替；截图、日志和 WebView2 临时数据只能留在 Git 忽略的 `.local-artifacts/`。该流程验证窗口与视觉验收边界，不替代 Rust、Web 合同测试和 release build。详细清单见 [`docs/windows-port/WINDOWS_NATIVE_VISUAL_WORKFLOW.md`](docs/windows-port/WINDOWS_NATIVE_VISUAL_WORKFLOW.md)。
 
 本地启动：
 
@@ -105,10 +123,10 @@ open "build/codexU.app"
 1. **确认范围与远端**：检查工作树、当前分支、GitHub 登录、远端最新 tag/release；混合改动必须先确认归属。
 2. **内存风险门禁**：运行 `make memory-risk-check`，并人工复核 `build/memory-risk/report.md` 中的全局风险清单；失败或存在未解释的无界增长路径时禁止继续。
 3. **更新版本与文档**：更新 `Resources/Info.plist` 的短版本和递增 build number、`CHANGELOG.md`、`README.md`、`README.en.md`、`docs/release-notes-v<version>.md`。
-4. **构建验证**：运行 `make release-package`。该命令重新执行内存风险门禁、自测、双架构 DMG 构建、checksum、DMG 挂载、Mach-O 架构和 codesign 验证。
+4. **构建验证**：运行 `make release-package` 完成 macOS 双架构 DMG、checksum、DMG 挂载、Mach-O 架构和 codesign 验证；再由 Windows runner 执行 `scripts/build-windows-release.ps1`，构建并验证 x86_64 MSI/NSIS 安装包。`.github/workflows/release-packages.yml` 负责并行构建和跨平台 checksum 汇总。
 5. **回填 checksum**：把 `dist/*.sha256` 的真实值写入 release notes，再运行 `make release-check`；该命令再次执行内存风险门禁。
-6. **提交与发布**：release commit 使用 `chore(release): prepare v<version>`；创建 annotated tag `v<version>`；fetch 并检查 `origin/main...HEAD` 后，显式 push `main` 和 tag，再用 release notes 与四个精确资产创建 GitHub Release。
-7. **线上复核**：确认 Release 非 draft、stable/beta 属性正确、Latest 状态符合预期、四个资产上传成功、tag 指向 release commit，最后确认工作树清洁。
+6. **提交与发布**：release commit 使用 `chore(release): prepare v<version>`；创建 annotated tag `v<version>`；fetch 并检查 `origin/main...HEAD` 后，显式 push `main` 和 tag，再用 release notes 与四个安装包及四个 checksum 创建 GitHub Release。CI 只上传 artifact，不自动发布 Release。
+7. **线上复核**：确认 Release 非 draft、stable/beta 属性正确、Latest 状态符合预期、八个资产上传成功、tag 指向 release commit，最后确认工作树清洁。
 
 稳定约束：
 
@@ -124,6 +142,9 @@ open "build/codexU.app"
 - `CHANGELOG.md`
 - `DISTRIBUTION.md`
 - `Makefile`
+- `.github/workflows/release-packages.yml`
+- `scripts/build-windows-release.ps1`
+- `scripts/check-cross-platform-release-assets.sh`
 
 默认本地迭代不做版本 bump。
 

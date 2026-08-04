@@ -53,6 +53,7 @@ struct AgentUsageAggregator {
             recentThreads: Array(recentThreads),
             detailedUsage: detailedUsage,
             usageTrend: nil,
+            inferencePerformance: nil,
             projectBoard: projectBoard,
             toolUsages: toolUsages,
             skillUsages: skillUsages,
@@ -168,18 +169,36 @@ struct AgentUsageAggregator {
         )
 
         for value in values {
-            today.add(tokens: value.today.tokens, costUSD: costAvailability.today ? value.today.estimatedCostUSD : 0)
+            today.add(
+                tokens: value.today.tokens,
+                costUSD: costAvailability.today ? value.today.estimatedCostUSD : 0,
+                usesReferencePricing: costAvailability.today && value.today.usesReferencePricing
+            )
             twentyFourHour.add(
                 tokens: value.twentyFourHour.tokens,
-                costUSD: costAvailability.twentyFourHour ? value.twentyFourHour.estimatedCostUSD : 0
+                costUSD: costAvailability.twentyFourHour ? value.twentyFourHour.estimatedCostUSD : 0,
+                usesReferencePricing: costAvailability.twentyFourHour && value.twentyFourHour.usesReferencePricing
             )
-            sevenDay.add(tokens: value.sevenDay.tokens, costUSD: costAvailability.sevenDay ? value.sevenDay.estimatedCostUSD : 0)
-            month.add(tokens: value.month.tokens, costUSD: costAvailability.month ? value.month.estimatedCostUSD : 0)
+            sevenDay.add(
+                tokens: value.sevenDay.tokens,
+                costUSD: costAvailability.sevenDay ? value.sevenDay.estimatedCostUSD : 0,
+                usesReferencePricing: costAvailability.sevenDay && value.sevenDay.usesReferencePricing
+            )
+            month.add(
+                tokens: value.month.tokens,
+                costUSD: costAvailability.month ? value.month.estimatedCostUSD : 0,
+                usesReferencePricing: costAvailability.month && value.month.usesReferencePricing
+            )
             thirtyDay.add(
                 tokens: value.thirtyDay.tokens,
-                costUSD: costAvailability.thirtyDay ? value.thirtyDay.estimatedCostUSD : 0
+                costUSD: costAvailability.thirtyDay ? value.thirtyDay.estimatedCostUSD : 0,
+                usesReferencePricing: costAvailability.thirtyDay && value.thirtyDay.usesReferencePricing
             )
-            lifetime.add(tokens: value.lifetime.tokens, costUSD: costAvailability.lifetime ? value.lifetime.estimatedCostUSD : 0)
+            lifetime.add(
+                tokens: value.lifetime.tokens,
+                costUSD: costAvailability.lifetime ? value.lifetime.estimatedCostUSD : 0,
+                usesReferencePricing: costAvailability.lifetime && value.lifetime.usesReferencePricing
+            )
             parsedFileCount += value.parsedFileCount
             tokenEventCount += value.tokenEventCount
         }

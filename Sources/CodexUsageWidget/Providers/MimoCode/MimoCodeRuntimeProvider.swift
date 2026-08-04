@@ -417,6 +417,7 @@ private final class MimoCodeLocalReader {
           json_extract(m.data, '$.tokens.cache.write') AS cacheWriteTokens,
           json_extract(m.data, '$.modelID') AS model,
           json_extract(m.data, '$.providerID') AS provider,
+          json_extract(m.data, '$.variant') AS inferenceEffort,
           json_extract(m.data, '$.cost') AS recordedCostUSD,
           json_extract(m.data, '$.time.completed') AS timeCompleted
         FROM message m
@@ -490,6 +491,7 @@ private final class MimoCodeLocalReader {
         var monthCostCoverage = MimoCostCoverage()
         var thirtyDayCostCoverage = MimoCostCoverage()
         var lifetimeCostCoverage = MimoCostCoverage()
+        var inferenceSamples: [ModelInferenceSample] = []
         var tokenEventCount = 0
         var lifetimeTokens: Int64 = 0
         var todayTokens: Int64 = 0
@@ -537,6 +539,32 @@ private final class MimoCodeLocalReader {
             }
             let completedAt = mimoDate(event["timeCompleted"])
             let duration = completedAt.map { max(0, $0.timeIntervalSince(date)) }
+            if let completedAt,
+               let duration,
+               duration >= modelInferenceMinimumCallDurationSeconds,
+               current.outputTokens > 0 {
+                let effort = normalizedMimoInferenceEffort(mimoString(event["inferenceEffort"]))
+                    ?? modelInferenceUnspecifiedEffort
+                let tokenSample = CodexTokenCounterSample(
+                    inputTokens: current.inputTokens,
+                    cachedInputTokens: current.cachedInputTokens,
+                    cacheWriteInputTokens: current.cacheWriteInputTokens,
+                    outputTokens: current.outputTokens,
+                    reasoningOutputTokens: current.reasoningOutputTokens,
+                    totalTokens: current.totalTokens
+                )
+                inferenceSamples.append(
+                    ModelInferenceSample(
+                        completedAt: completedAt,
+                        durationSeconds: duration,
+                        outputTokens: current.outputTokens,
+                        reasoningOutputTokens: min(current.reasoningOutputTokens, current.outputTokens),
+                        model: model,
+                        effort: effort,
+                        eventIdentity: CodexTokenEventIdentity(cumulative: nil, lastUsage: tokenSample)
+                    )
+                )
+            }
             let visibleTokens = current.visibleTotalTokens
             tokenEventCount += 1
             lifetimeCostCoverage.record(hasRecordedCost: recordedCostUSD != nil)
@@ -724,6 +752,17 @@ private final class MimoCodeLocalReader {
             database: database,
             rootSessionIDs: rootSessionIDs
         )
+        let inferencePerformance: ModelInferencePerformanceHistory? = {
+            guard let firstSample = inferenceSamples.first else { return nil }
+            return ModelInferencePerformanceBuilder.makeHistory(
+                samples: inferenceSamples,
+                recordingStartedAt: inferenceSamples.reduce(firstSample.completedAt) {
+                    min($0, $1.completedAt)
+                },
+                dayStart: dayStart,
+                calendar: calendar
+            )
+        }()
 
         let usage = LocalUsage(
             lifetimeTokens: lifetimeTokens,
@@ -762,6 +801,7 @@ private final class MimoCodeLocalReader {
                 dailyCostAvailability: dailyCostAvailability,
                 modelDailyCostAvailability: modelDailyCostAvailability
             ),
+            inferencePerformance: inferencePerformance,
             projectBoard: projectBoard,
             toolUsages: toolUsages,
             skillUsages: skillUsages,
@@ -2142,6 +2182,12 @@ private func mimoModelName(_ value: String?) -> String {
 private func mimoProviderName(_ value: String?, model: String) -> String {
     let raw = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     return raw.isEmpty ? modelProviderName(for: model) : raw
+}
+
+private func normalizedMimoInferenceEffort(_ value: String?) -> String? {
+    guard let value else { return nil }
+    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return normalized.isEmpty ? nil : normalized
 }
 
 private func estimatedMimoReferenceCost(
