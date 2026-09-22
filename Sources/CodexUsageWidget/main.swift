@@ -639,6 +639,8 @@ private struct SessionUsageDelta: Codable {
     let model: String?
     let modelProvider: String?
     var endToEndDurationMs: Double?
+    // Output from the same complete model call as endToEndDurationMs.
+    var throughputOutputTokens: Int64?
     let serviceTier: String?
     let eventIdentity: CodexTokenEventIdentity
 }
@@ -1396,8 +1398,8 @@ final class UsageStore: ObservableObject {
 
 final class CodexUsageReader {
     private let fileManager = FileManager.default
-    private let localAnalyticsCacheVersion = 15
-    private let sessionUsageCacheVersion = 10
+    private let localAnalyticsCacheVersion = 17
+    private let sessionUsageCacheVersion = 11
     private let inferenceSampleSchemaVersion = 2
     private static let memorySessionUsageCacheLimit = 64
     private static let persistentSessionUsageCacheLimit = 1_024
@@ -2181,7 +2183,7 @@ final class CodexUsageReader {
             tokens: inout [String: Int64],
             timeMs: inout [String: Double]
         ) {
-            let outputTokens = delta.tokens.outputTokens + delta.tokens.reasoningOutputTokens
+            guard let outputTokens = delta.throughputOutputTokens else { return }
             guard outputTokens > 0, let duration = delta.endToEndDurationMs, duration > 0 else { return }
             tokens[key, default: 0] += outputTokens
             timeMs[key, default: 0] += duration
@@ -2860,9 +2862,8 @@ final class CodexUsageReader {
             return cached
         }
 
-        let baseEventPattern = #""type":"(session_meta|turn_context|thread_settings_applied|token_count|task_complete|function_call|custom_tool_call)"|"(model|provider)[A-Za-z_]*":"#
         let inferenceEventPattern = #""type":"(session_meta|turn_context|thread_settings_applied|token_count|task_complete|function_call|custom_tool_call|function_call_output|custom_tool_call_output|tool_search_call|tool_search_output|web_search_call|mcp_tool_call_end|web_search_end|patch_apply_end|image_generation_end|reasoning|agent_message|agent_reasoning)"|"role":"assistant"|"(model|provider)[A-Za-z_]*":"#
-        let eventPattern = collectInference ? inferenceEventPattern : baseEventPattern
+        let eventPattern = inferenceEventPattern
         let sessionMetaNeedle = Data(#""type":"session_meta""#.utf8)
         let turnContextNeedle = Data(#""type":"turn_context""#.utf8)
         let threadSettingsNeedle = Data(#""type":"thread_settings_applied""#.utf8)
@@ -2941,7 +2942,6 @@ final class CodexUsageReader {
         var inferenceSamples: [ModelInferenceSample] = []
         var toolCalls: [String: Int] = [:]
         var skillLoads: [SkillLoadEvent] = []
-        var pendingDurationDeltaIndex: Int?
         let maximumSessionLineBytes = 4 * 1_024 * 1_024
         var droppingOversizedLine = false
 
@@ -2983,8 +2983,7 @@ final class CodexUsageReader {
                         deltas: &deltas,
                         inferenceSamples: &inferenceSamples,
                         toolCalls: &toolCalls,
-                        skillLoads: &skillLoads,
-                        pendingDurationDeltaIndex: &pendingDurationDeltaIndex
+                        skillLoads: &skillLoads
                     )
                 }
                 droppingOversizedLine = false
@@ -3023,8 +3022,7 @@ final class CodexUsageReader {
                 deltas: &deltas,
                 inferenceSamples: &inferenceSamples,
                 toolCalls: &toolCalls,
-                skillLoads: &skillLoads,
-                pendingDurationDeltaIndex: &pendingDurationDeltaIndex
+                skillLoads: &skillLoads
             )
         }
 
@@ -3133,7 +3131,6 @@ final class CodexUsageReader {
         var inferenceSamples: [ModelInferenceSample] = []
         var toolCalls: [String: Int] = [:]
         var skillLoads: [SkillLoadEvent] = []
-        var pendingDurationDeltaIndex: Int?
 
         while let newline = buffer.firstIndex(of: 10) {
             let lineData = buffer.subdata(in: buffer.startIndex..<newline)
@@ -3165,8 +3162,7 @@ final class CodexUsageReader {
                 deltas: &deltas,
                 inferenceSamples: &inferenceSamples,
                 toolCalls: &toolCalls,
-                skillLoads: &skillLoads,
-                pendingDurationDeltaIndex: &pendingDurationDeltaIndex
+                skillLoads: &skillLoads
             )
         }
 
@@ -3198,8 +3194,7 @@ final class CodexUsageReader {
                 deltas: &deltas,
                 inferenceSamples: &inferenceSamples,
                 toolCalls: &toolCalls,
-                skillLoads: &skillLoads,
-                pendingDurationDeltaIndex: &pendingDurationDeltaIndex
+                skillLoads: &skillLoads
             )
         }
 
@@ -3233,8 +3228,7 @@ final class CodexUsageReader {
         deltas: inout [SessionUsageDelta],
         inferenceSamples: inout [ModelInferenceSample],
         toolCalls: inout [String: Int],
-        skillLoads: inout [SkillLoadEvent],
-        pendingDurationDeltaIndex: inout Int?
+        skillLoads: inout [SkillLoadEvent]
     ) {
         let isSessionMeta = lineData.range(of: sessionMetaNeedle) != nil
         let isTurnContext = lineData.range(of: turnContextNeedle) != nil
@@ -3306,13 +3300,6 @@ final class CodexUsageReader {
         }
 
         if isTaskComplete, payloadType == "task_complete" {
-            if let index = pendingDurationDeltaIndex,
-               deltas.indices.contains(index),
-               let duration = doubleValue(payload["duration_ms"]),
-               duration > 0 {
-                deltas[index].endToEndDurationMs = duration
-            }
-            pendingDurationDeltaIndex = nil
             return
         }
 
@@ -3344,11 +3331,12 @@ final class CodexUsageReader {
             cumulative: cumulativeSample,
             lastUsage: lastUsageSample
         )
-        if let inferenceSample = inferenceTracker.consumeTokenEvent(
+        let inferenceSample = inferenceTracker.consumeTokenEvent(
             at: date,
             lastUsage: lastUsageSample,
             eventIdentity: eventIdentity
-        ) {
+        )
+        if let inferenceSample {
             inferenceSamples.append(inferenceSample)
         }
 
@@ -3362,11 +3350,11 @@ final class CodexUsageReader {
             tokens: delta,
             model: activeModel ?? detectedModel ?? currentModel,
             modelProvider: detectedProvider ?? currentProvider,
-            endToEndDurationMs: nil,
+            endToEndDurationMs: inferenceSample.map { $0.durationSeconds * 1_000 },
+            throughputOutputTokens: inferenceSample?.outputTokens,
             serviceTier: activeServiceTier,
             eventIdentity: eventIdentity
         ))
-        pendingDurationDeltaIndex = deltas.count - 1
     }
 
     private func tokenEventModel(
@@ -8215,6 +8203,7 @@ private enum ModelUsagePeriod: String, CaseIterable, Identifiable {
 struct ModelUsagePanel: View {
     @State private var period: ModelUsagePeriod = .today
     @State private var searchText = ""
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.visualTokens) private var visualTokens
     let modelUsage: ModelUsageBreakdown
     let language: WidgetLanguage
@@ -8262,17 +8251,19 @@ struct ModelUsagePanel: View {
     var body: some View {
         DashboardCard {
             VStack(alignment: .leading, spacing: dashboardCardContentSpacing) {
-                HStack(spacing: dashboardCardHeaderSpacing) {
-                    Text(language.text("模型用量", "Model usage"))
-                        .font(.system(size: dashboardCardTitleSize, weight: .semibold))
-                    compactSearchField
-                    Text(language.text("\(items.count) 个模型", "\(items.count) models"))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 8)
-                    periodPicker
+                DashboardCardHeader(
+                    title: language.text("模型用量", "Model usage"),
+                    systemName: "cpu"
+                ) {
+                    HStack(spacing: 7) {
+                        compactSearchField
+                        Text(language.text("\(items.count) 个模型", "\(items.count) models"))
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        periodPicker
+                    }
                 }
-                .frame(height: dashboardCardHeaderHeight)
                 modelTable
             }
         }
@@ -8298,95 +8289,124 @@ struct ModelUsagePanel: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 5)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 7)
+        .frame(height: 22)
         .background(
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(FixedVisualPalette.surfaceTrack)
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(FixedVisualPalette.controlFill(colorScheme))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(FixedVisualPalette.controlStroke(colorScheme), lineWidth: 0.8)
+                }
         )
     }
 
     private var periodPicker: some View {
-        HStack(spacing: 1) {
+        HStack(spacing: 0) {
             ForEach(ModelUsagePeriod.allCases) { item in
                 Button {
                     period = item
                 } label: {
                     Text(item.label(language))
                         .font(.system(size: 9, weight: period == item ? .semibold : .regular))
-                        .foregroundStyle(period == item ? .primary : .secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
+                        .foregroundStyle(period == item ? Color.white : Color.secondary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 22)
                         .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(period == item ? visualTokens.selection.fill.color : Color.clear)
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(period == item ? visualTokens.accent.primary.color : Color.clear)
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(period == item ? .isSelected : [])
             }
         }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(FixedVisualPalette.controlFill(colorScheme))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(FixedVisualPalette.controlStroke(colorScheme), lineWidth: 0.8)
+                }
+        )
         .accessibilityLabel(language.text("模型统计周期", "Model usage period"))
     }
 
     private var modelTable: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 4) {
             ModelUsageHeader(language: language)
-            Divider()
             if items.isEmpty {
                 Text(emptyStateText)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(FixedVisualPalette.controlFill(colorScheme))
+                    )
             } else {
                 let maxTokens = items.map(\.tokens).max() ?? 1
                 ForEach(items) { item in
                     ModelUsageRow(item: item, language: language, maxTokens: maxTokens)
-                    if item.id != items.last?.id {
-                        Divider()
-                    }
                 }
             }
         }
-        .cardBackground(cornerRadius: 10)
     }
 }
 
 private struct ModelUsageHeader: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.visualTokens) private var visualTokens
     let language: WidgetLanguage
 
     var body: some View {
         HStack(spacing: 8) {
-            header(language.text("模型", "Model"), width: 160, alignment: .leading)
-            Color.clear.frame(width: 120, height: 1)
+            header(language.text("模型与相对用量", "Model & relative usage"), width: 240, alignment: .leading)
             Spacer(minLength: 4)
-            header(language.text("速度", "TPS"), width: 40, alignment: .trailing, color: FixedVisualPalette.statusNeutral)
-            header(language.text("未缓存", "Unc"), width: 42, alignment: .trailing, color: visualTokens.data.tokenInput.color)
-            header(language.text("缓存", "Cache"), width: 42, alignment: .trailing, color: visualTokens.data.tokenCached.color)
-            header(language.text("输出", "Out"), width: 42, alignment: .trailing, color: visualTokens.data.tokenOutput.color)
-            header(language.text("总消耗", "Total"), width: 46, alignment: .trailing, color: .primary)
+            header(language.text("速度", "TPS"), width: 40, alignment: .trailing)
+            header(language.text("未缓存", "Unc"), width: 42, alignment: .trailing, marker: visualTokens.data.tokenInput.color)
+            header(language.text("缓存", "Cache"), width: 42, alignment: .trailing, marker: visualTokens.data.tokenCached.color)
+            header(language.text("输出", "Out"), width: 42, alignment: .trailing, marker: visualTokens.data.tokenOutput.color)
+            header(language.text("总消耗", "Total"), width: 46, alignment: .trailing)
             header(language.text("缓存率", "Hit"), width: 36, alignment: .trailing)
-            header(language.text("费用", "Cost"), width: 46, alignment: .trailing)
+            header(language.text("费用", "Cost"), width: 52, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .frame(height: 28)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(FixedVisualPalette.controlFill(colorScheme))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(FixedVisualPalette.controlStroke(colorScheme), lineWidth: 0.8)
+                }
+        )
     }
 
     private func header(
         _ title: String,
         width: CGFloat?,
         alignment: Alignment,
-        color: Color = .secondary
+        marker: Color? = nil
     ) -> some View {
-        Text(title)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(color)
-            .lineLimit(1)
+        HStack(spacing: 4) {
+            if let marker {
+                Circle()
+                    .fill(marker)
+                    .frame(width: 5, height: 5)
+            }
+            Text(title)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
             .frame(width: width, alignment: alignment)
     }
 }
 
 private struct ModelUsageRow: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.visualTokens) private var visualTokens
     let item: ModelUsageItem
     let language: WidgetLanguage
@@ -8398,16 +8418,10 @@ private struct ModelUsageRow: View {
         return Double(item.cachedInputTokens) / Double(input) * 100
     }
 
-    private var providerColor: Color {
-        let model = item.model.lowercased()
-        if model.contains("mimo") { return FixedVisualPalette.statusWarning }
-        if model.contains("gpt") || model.contains("codex") || model.hasPrefix("o1") || model.hasPrefix("o3") { return FixedVisualPalette.statusSuccess }
-        if model.contains("claude") { return visualTokens.accent.secondary.color }
-        if model.contains("qwen") { return FixedVisualPalette.statusInfo }
-        if model.contains("glm") { return visualTokens.accent.primaryLight.color }
-        if model.contains("deepseek") { return FixedVisualPalette.statusDanger }
-        if model.contains("gemini") { return FixedVisualPalette.statusSuccess }
-        return FixedVisualPalette.statusNeutral
+    private var modelColor: Color {
+        let colors = visualTokens.data.modelSeries ?? visualTokens.data.series
+        guard !colors.isEmpty else { return visualTokens.accent.primary.color }
+        return colors[stableModelColorSlot(for: item.id, count: colors.count)].color
     }
 
     private var hasPriceData: Bool {
@@ -8430,26 +8444,31 @@ private struct ModelUsageRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(item.model)
                     .font(.system(size: 11, weight: .semibold))
                     .lineLimit(1)
                 HStack(spacing: 4) {
                     Text(item.provider)
                         .font(.system(size: 8, weight: .medium))
-                        .foregroundStyle(providerColor)
+                        .foregroundStyle(modelColor)
+                        .padding(.horizontal, 5)
+                        .frame(height: 15)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(modelColor.opacity(0.12))
+                        )
                     if hasPriceData {
                         Text(priceText)
                             .font(.system(size: 7, weight: .medium, design: .rounded))
-                            .foregroundStyle(modelCurrencyColor(item.currency).opacity(0.6))
+                            .foregroundStyle(.tertiary)
                             .lineLimit(1)
                     }
                 }
+                ModelUsageProgressBar(value: item.tokens, maxValue: maxTokens, color: modelColor)
+                    .frame(height: 4)
             }
-            .frame(width: 160, alignment: .leading)
-
-            ModelUsageProgressBar(value: item.tokens, maxValue: maxTokens, color: providerColor)
-                .frame(width: 120, height: 4)
+            .frame(width: 240, alignment: .leading)
 
             Spacer(minLength: 4)
 
@@ -8472,11 +8491,15 @@ private struct ModelUsageRow: View {
             Text(formatModelUsageCost(item.estimatedCostUSD, currency: item.currency))
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .monospacedDigit()
-                .foregroundStyle(modelCurrencyColor(item.currency))
-                .frame(width: 46, alignment: .trailing)
+                .foregroundStyle(.primary)
+                .frame(width: 52, alignment: .trailing)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(FixedVisualPalette.controlFill(colorScheme))
+        )
         .help(language.text(
             "\(item.provider) \(item.model)：总计 \(formatTokens(item.tokens))，缓存命中 \(Int(cacheHitRate))%，\(costBasisText)",
             "\(item.provider) \(item.model): total \(formatTokens(item.tokens)), cache hit \(Int(cacheHitRate))%, \(costBasisText)"
@@ -8523,10 +8546,6 @@ private func modelSpeedColor(_ tokensPerSecond: Double) -> Color {
     if tokensPerSecond >= 40 { return FixedVisualPalette.statusInfo }
     if tokensPerSecond >= 20 { return FixedVisualPalette.statusWarning }
     return FixedVisualPalette.statusDanger
-}
-
-private func modelCurrencyColor(_ currency: ModelTokenCurrency) -> Color {
-    currency == .cny ? FixedVisualPalette.statusDanger : FixedVisualPalette.statusSuccess
 }
 
 private func formatModelUsageCost(_ value: Double?, currency: ModelTokenCurrency) -> String {

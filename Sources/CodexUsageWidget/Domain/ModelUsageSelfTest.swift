@@ -29,7 +29,10 @@ enum ModelUsageSelfTest {
         expect(mimoPrice.currency == .cny, "Mimo price should use CNY")
         expect(mimoPrice.inputPerMillion == 2 && mimoPrice.cachedInputPerMillion == 0.5 && mimoPrice.outputPerMillion == 8,
                "Mimo price should match the develop model-usage table")
-        let unknownPrice = modelUsageTokenPrice(for: "gpt-5.6-sol")
+        let gpt56Price = modelUsageTokenPrice(for: "gpt-5.6-sol")
+        expect(gpt56Price.inputPerMillion == 5 && gpt56Price.outputPerMillion == 30,
+               "GPT-5.6 should use the upstream explicit price")
+        let unknownPrice = modelUsageTokenPrice(for: "unknown-local-model")
         expect(unknownPrice.inputPerMillion == 0 && unknownPrice.outputPerMillion == 0,
                "unknown models must not inherit another model's price")
 
