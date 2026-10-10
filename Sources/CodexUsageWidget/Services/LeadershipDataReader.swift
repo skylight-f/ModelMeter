@@ -90,6 +90,29 @@ final class LeadershipDataReader {
         )
     }
 
+    /// One-time recovery from the previous reader's source cache; never reads session logs.
+    func restoreCached(data: Data, observedAt: Date, calendar: Calendar) -> LeadershipDashboardSnapshot? {
+        guard data.count <= 2 * 1_024 * 1_024,
+              let cache = try? JSONDecoder().decode(LeadershipSourceCache.self, from: data),
+              cache.version == cacheVersion, !cache.entries.isEmpty, cache.entries.count < maximumCacheEntries else { return nil }
+        let sources = cache.entries.sorted { $0.key < $1.key }.map { $0.value.source }
+        let workers = deduplicatedWorkers(sources.compactMap(\.worker))
+        let intervals = Dictionary(sources.flatMap(\.intervals).map { ($0.id, $0) },
+                                   uniquingKeysWith: { existing, _ in existing })
+        return LeadershipAggregator().makeDashboard(workers: workers, intervals: Array(intervals.values),
+                                                    now: observedAt, calendar: calendar)
+    }
+
+    // Preserve the fork's MimoCode evidence while Codex/Claude move to the index.
+    // Only structured intervals and display names enter the SQL union/sweep.
+    func indexedMimoIntervals(context: RuntimeLoadContext) -> [(interval: LeadershipInterval, projectName: String)] {
+        let earliest = context.statistics.calendar.date(byAdding: .day, value: -28,
+            to: context.statistics.startOfDay(for: context.now)) ?? context.now
+        return mimoLeadershipSources(context: context, earliestDate: earliest).flatMap { source in
+            source.intervals.map { ($0, source.worker?.projectName ?? "未归类") }
+        }
+    }
+
     private func deduplicatedWorkers(_ workers: [LeadershipWorker]) -> [LeadershipWorker] {
         var byID: [String: LeadershipWorker] = [:]
         for worker in workers {

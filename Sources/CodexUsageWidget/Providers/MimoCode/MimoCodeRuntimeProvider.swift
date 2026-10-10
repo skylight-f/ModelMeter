@@ -3,6 +3,32 @@ import Foundation
 struct MimoCodeRuntimeProvider: RuntimeUsageProvider {
     let scope: RuntimeScope = .mimoCode
 
+    func loadQuotaSnapshot(context: RuntimeLoadContext) -> RuntimeUsageSnapshot {
+        // MimoCode has no official quota source. Keep this fast slice separate
+        // from token history and tasks, rather than falling back to loadSnapshot.
+        runtimeSnapshot(context: context, account: MimoCodeLocalReader().loadAccount(context: context),
+                        local: nil, messages: [])
+    }
+
+    func loadLocalSnapshot(context: RuntimeLoadContext) -> RuntimeUsageSnapshot {
+        var messages: [String] = []
+        let reader = MimoCodeLocalReader()
+        let local = reader.loadLocalUsage(context: context, messages: &messages)
+        reader.appendDiagnostics(to: &messages)
+        return runtimeSnapshot(context: context, account: nil, local: local, messages: messages)
+    }
+
+    private func runtimeSnapshot(context: RuntimeLoadContext, account: AccountInfo?,
+                                 local: LocalUsage?, messages: [String]) -> RuntimeUsageSnapshot {
+        RuntimeUsageSnapshot(scope: scope, snapshot: UsageSnapshot(
+            refreshedAt: context.now, account: account, limitId: scope.runtimeId, limitName: "MimoCode local",
+            quotaReadSucceeded: false, fiveHourQuota: nil, sevenDayQuota: nil, monthlyQuota: nil,
+            credits: nil, cloudLifetimeTokens: nil, local: local, taskBoard: nil, messages: messages),
+            status: local == nil ? .unavailable : .localOnly,
+            quotaSourceLabel: "MimoCode local records; quota unavailable",
+            usageSourceLabel: "MimoCode local database")
+    }
+
     func loadSnapshot(context: RuntimeLoadContext) -> RuntimeUsageSnapshot {
         var messages: [String] = []
         let reader = MimoCodeLocalReader()

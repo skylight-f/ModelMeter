@@ -190,6 +190,38 @@ enum MimoCodeRuntimeProviderSelfTest {
         let local = try unwrap(runtime.snapshot.local, "usage fixture should produce local usage")
         try expect(runtime.status == .localOnly, "valid fixture should be local-only")
         try expect(runtime.snapshot.account?.emailPresent == true, "active fixture account should expose email presence")
+        let loadContext = context(homeDirectory: root)
+        let provider = MimoCodeRuntimeProvider()
+        let quotaSlice = provider.loadQuotaSnapshot(context: loadContext)
+        try expect(!quotaSlice.snapshot.quotaReadSucceeded && quotaSlice.snapshot.local == nil
+            && quotaSlice.snapshot.taskBoard == nil, "Mimo quota slice must not parse history or tasks")
+        let localSlice = provider.loadLocalSnapshot(context: loadContext)
+        try expect(localSlice.snapshot.local == local && localSlice.snapshot.taskBoard == nil,
+            "Mimo local slice must retain every detail independently of tasks")
+
+        let loaders = HomeLoaders(restore: { _ in nil }, quota: { scope, context in
+            scope == .mimoCode ? provider.loadQuotaSnapshot(context: context) : nil
+        }, tasks: { scope, context in
+            scope == .mimoCode ? provider.loadTaskBoard(context: context) : nil
+        }, local: { scope, context in
+            scope == .mimoCode ? provider.loadLocalSnapshot(context: context) : nil
+        }, leadership: { _ in .empty }, save: { _, _ in }, usesHistoryIndex: true)
+        let coordinator = UsageRefreshCoordinator(loaders: loaders, foregroundDeadline: 0.5, historyDelay: 0.01)
+        var latest: HomePresentation?
+        coordinator.onChange = { latest = $0 }
+        coordinator.start(context: loadContext)
+        defer { coordinator.stop() }
+        let deadline = Date().addingTimeInterval(5)
+        while latest?.sectionStatus(scope: .mimoCode, kind: .local).hasDetails != true && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        try expect(latest?.snapshot.runtime(for: .mimoCode)?.snapshot.local == local,
+            "indexed home must still publish Mimo token totals and all local details")
+        try expect(latest?.sectionStatus(scope: .mimoCode, kind: .local).hasDetails == true,
+            "Mimo trends/models/inference/projects/skills must pass the history-details gate")
+        coordinator.acceptHistoryFailure(.diskFull)
+        try expect(latest?.sectionStatus(scope: .mimoCode, kind: .local).historyError == nil,
+            "Codex/Claude index failure must not mark Mimo's direct data as failed")
         try expect(
             local.lifetimeTokens == 3_500,
             "native root, child, and imported-session continuation events should count (got \(local.lifetimeTokens))"
