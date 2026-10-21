@@ -14,7 +14,9 @@ struct UsageFileStamp: Codable, Equatable {
 
     static func capture(url: URL, committedOffset: UInt64) throws -> UsageFileStamp {
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { throw UsageIndexError.sourceChanged }
+        guard descriptor >= 0 else {
+            throw errno == ENOENT || errno == ENOTDIR ? UsageIndexError.sourceMissing : .sourceChanged
+        }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
         var before = stat()

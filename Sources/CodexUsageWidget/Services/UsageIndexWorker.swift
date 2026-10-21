@@ -151,7 +151,7 @@ final class UsageIndexWorker {
                     checkpoint: state?.parser ?? CodexIndexCheckpoint(), previousStamp: state?.stamp,
                     finishFrozenTail: state?.awaitingNewline ?? false, runtime: runtime, claudeCheckpoint: state?.claude,
                     forceRebuild: try checkpoint.map { cp in
-                        (try store.scalar("SELECT parser_version FROM source_generation WHERE source_id=? AND generation=?", [.text(source),.integer(cp.generation)]) ?? 0) < 4
+                        (try store.scalar("SELECT parser_version FROM source_generation WHERE source_id=? AND generation=?", [.text(source),.integer(cp.generation)]) ?? 0) < 5
                     } ?? false)
                 let requestEpoch = epoch
                 busy.insert(slot)
@@ -170,6 +170,18 @@ final class UsageIndexWorker {
                             }
                         } catch {
                             let code = error as? UsageIndexError ?? .databaseFailure
+                            if code == .sourceMissing {
+                                do {
+                                    try store.observeSource(source: source, identity: "", targetEnd: 0, status: "missing", now: Date())
+                                    try store.finishJob(job, more: false, retryAt: Date().addingTimeInterval(60), now: Date())
+                                    try store.execute("UPDATE job SET cursor='{}' WHERE id=?", [.text(job.id)])
+                                    try self.materializers[runtime]?.enqueueRetained(source)
+                                    self.materializers[runtime]?.invalidateArchive()
+                                    self.failures.removeValue(forKey: source)
+                                } catch { self.publish(error as? UsageIndexError ?? .databaseFailure) }
+                                self.dispatch()
+                                return
+                            }
                             try? store.observeSource(source: source, identity: checkpoint?.identity ?? "",
                                 targetEnd: checkpoint?.targetEnd ?? 0, status: "unreadable", now: Date())
                             self.failures[source, default: 0] += 1
@@ -237,7 +249,7 @@ final class UsageIndexWorker {
         guard let store else { throw UsageIndexError.cancelled }
         rawBytes += response.batch.readBytes
         try store.observeSource(source: source, identity: response.stamp.identity,
-            targetEnd: Int64(response.stamp.size), status: "readable", now: Date())
+            targetEnd: Int64(response.stamp.size), status: response.batch.awaitingNewline ? "incomplete" : "readable", now: Date())
         let encoder = JSONEncoder()
         func state(_ parser: CodexIndexCheckpoint, _ stamp: UsageFileStamp, awaiting: Bool = false) throws -> String {
             let data = try encoder.encode(UsageIndexedCodexState(parser: parser, stamp: stamp, awaitingNewline: awaiting, claude: response.claude?.checkpoint))
@@ -349,6 +361,8 @@ final class UsageIndexWorker {
             try materializers[response.claude == nil ? "codex" : "claude-code"]?.enqueue(source)
         }
         if response.batch.awaitingNewline {
+            try materializers[response.claude == nil ? "codex" : "claude-code"]?.enqueueRetained(source)
+            materializers[response.claude == nil ? "codex" : "claude-code"]?.invalidateArchive()
             try store.finishJob(job, more: true, retryAt: Date().addingTimeInterval(30), now: Date())
             writer.asyncAfter(deadline: .now() + 30) { self.dispatch() }
         } else {

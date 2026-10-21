@@ -1,163 +1,98 @@
-# Windows 版本：Phase 4 Dashboard UI（当前）
+# Windows 开发指南
 
-当前 checkout 已包含 Phase 1/2 的本地数据管线和 Phase 4 Dashboard UI：
+[安装与使用](../docs/WINDOWS.md) · [项目主页](../README.md) · [贡献约定](../CONTRIBUTING.md)
 
-- Rust reader 读取本机 Codex transcript、`state_5.sqlite` 和 automation 元数据
-- Tauri IPC、额度状态、用量、推理性能、任务、项目、Skills 和 AI Leadership Dashboard
-- 中英文设置、Light/Dark/System 外观和六套语义 palette catalog
-- Windows 原生 exact-HWND、后台不抢前台的视觉采集 workflow
+`windows/` 是 codexU 的 Tauri + Rust 适配实现，前端使用 React/Vite，覆盖 macOS 版中 Codex 相关功能的子集。目前不支持 Claude Code。欢迎贡献 Codex 相关功能的 Windows 适配。
 
-## Windows Dashboard showcase
-
-![codexU Windows AI Leadership dashboard](../docs/windows-port/showcase/assets/windows-glass-light-default-overview.png)
-
-这是一张当前 Windows Web 实现的 AI Leadership 截图：Light 主题、default palette、
-Playwright viewport `1440×900`。画面只展示聚合指标和领导力界面，不包含任务标题、项目名或本机路径。
-它用于展示当前 Dashboard 的信息层级和玻璃表面，不作为真实 Tauri HWND、DPI、窗口层级或原生透明
-路径的验收证据。
-
-任务快照读取并展示：
-
-- 线程标题、项目路径、模型、归档状态、Git 信息
-- SQLite 读取失败时自动降级为 JSONL-only
-- 标题优先使用 `title`，为空时回退到 `preview`，展示前归一化并截断到 48 个字符
-- 工作区只展示路径尾名，automation 优先使用配置中的 `name`
-
-## 安装（推荐）
-
-Windows 用户可以直接打开[最新 GitHub Release](https://github.com/shanggqm/codexU/releases/latest)，在
-Assets 中下载带有 `-setup.exe` 后缀的 NSIS 安装包：
-
-1. 下载 `codexU-<version>-windows-x86_64-setup.exe`。
-2. 双击安装包并按向导完成安装；它使用当前用户安装，不需要管理员权限。
-3. 从开始菜单或安装目录启动 `codexU`。
-
-Release 页面同时提供 MSI 安装包和对应的 `.sha256` 文件。需要通过 Windows Installer 管理安装时选择 MSI；
-需要快速完成当前用户安装时，优先选择 NSIS 安装包。仓库默认发布包尚未进行代码签名，Windows 首次运行时
-可能显示安全提示。
-
-## 快速开始
-
-Windows 工作区使用 Node.js 22.12 或更新版本和 MSVC ABI。首次在当前检出目录开发时，
-安装并设置项目级 toolchain override：
-
-```powershell
-rustup toolchain install 1.97.1-x86_64-pc-windows-msvc --profile minimal --component rustfmt
-rustup override set 1.97.1-x86_64-pc-windows-msvc
-```
-
-该 override 只作用于当前 `windows/` 目录，不修改全局默认 toolchain。仓库不提交
-`rust-toolchain.toml`，因为只写版本号时，rustup 会沿用用户的 default host，在配置为
-GNU 的 Windows 环境中意外选择 GNU ABI，并额外要求系统提供 `dlltool.exe`。
-
-```powershell
-cd windows
-cargo build --release
-
-# 使用默认路径（~/.codex/state_5.sqlite）
-$env:RUST_LOG="info"
-.\target\release\codexu-probe.exe --summary
-
-# 指定 Codex 数据根
-.\target\release\codexu-probe.exe --codex-root "$env:USERPROFILE\.codex" --summary
-```
-
-## 验证
-
-```powershell
-# Rust workspace tests
-cargo +stable-x86_64-pc-windows-msvc test --workspace
-```
-
-### Web 验证
-
-默认 Playwright 运行使用仓库内的合成 fixture，因此在没有本机 Codex 历史的干净 runner 上也可复现。
-只有显式设置 `CODEXU_VISUAL_LIVE=1` 时，才以只读方式加载当前机器的本地聚合数据；两种模式的截图和
-manifest 都只写入 Git 忽略的 `.local-artifacts/`。
-
-```powershell
-cd windows\apps\codexu-tauri\web
-npm ci
-npm run build
-npm run test:contracts
-npm run test:visual
-
-# 可选：以本机只读数据复核单个 surface
-$env:CODEXU_VISUAL_LIVE="1"
-$env:CODEXU_VISUAL_SURFACE="inference"
-npm run test:visual
-Remove-Item Env:CODEXU_VISUAL_LIVE, Env:CODEXU_VISUAL_SURFACE
-```
-
-### 原生视觉验收
-
-Dashboard 的正式 Windows 本机采集入口会构建真实 Tauri release 应用，并执行一次
-最大化、exact HWND 的采集运行。Overview 仅采集一个顶部 viewport；Tasks、AI Leadership、
-Usage 与 Skills 使用动态编号的 panel segments；Projects 仅采集一个最大化的首个 viewport。
-采集实例保持最大化，但以 non-activating background tool window 运行：不改变用户当前前台窗口，
-并从任务栏和 Alt-Tab 排除；正常启动 codexU 的窗口行为不变。
-截图、日志和 WebView2 临时数据只写入
-Git 忽略的 `.local-artifacts/`；当前契约不包含额外的 client sizes。
-
-本轮 Windows V0 的原生视觉矩阵与 shell lifecycle 证据在按 build `26200` 归类的 Windows 11
-环境完成；Windows 10 仍是支持目标，但未在本轮实机观测。该说明只描述本轮验收环境，
-不把当前主机结果扩展为跨 OS 结论。
-
-测试分三层：
-
-1. `-PreflightOnly` 只检查依赖、脚本语法、窗口策略和输出边界，不构建、不启动窗口。
-2. `Test-NativeVisualCaptureWorkflow.ps1` 检查采集 workflow 的静态契约，包括最大化、non-activating、保留前台窗口、后台 Z-order、tool window、任务栏/Alt-Tab 排除和精确 capture 参数。
-3. `Test-NativeVisualCaptureCoverage.ps1` 构建并启动真实 Tauri release 应用，覆盖各 Dashboard surface，验证 exact HWND、真实截图、前台窗口未改变和最终进程清理。
-
-```powershell
-cd ..
-
-# 不启动 app 的快速检查
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\Capture-NativeVisuals.ps1 -PreflightOnly
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\tests\Test-NativeVisualCaptureWorkflow.ps1
-
-# 真实窗口覆盖测试（会构建、启动、截图并清理）
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\tests\Test-NativeVisualCaptureCoverage.ps1
-
-# 正式采集
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\Capture-NativeVisuals.ps1
-
-# 只采集 Skills 的聚焦运行
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\Capture-NativeVisuals.ps1 -Surface Skills
-```
-
-Coverage 运行速度不是当前验收重点；重点是它不会抢焦点或覆盖用户正在使用的窗口。运行边界、DPI 说明、精确 PID 清理规则和人工验收清单见
-[`docs/windows-port/WINDOWS_NATIVE_VISUAL_WORKFLOW.md`](../docs/windows-port/WINDOWS_NATIVE_VISUAL_WORKFLOW.md)。
+本文面向开发者，介绍工程结构、环境配置、本地运行、验证和打包入口。下载安装包请看[Windows 使用说明](../docs/WINDOWS.md)。
 
 ## 工程结构
 
 ```text
 windows/
-├── Cargo.toml
-├── README.md
-└── crates/
-    ├── codexu-core/
-    │   ├── Cargo.toml
-    │   └── src/
-    │       ├── lib.rs
-    │       ├── models/
-    │       │   ├── mod.rs
-    │       │   ├── usage.rs
-    │       │   ├── runtime.rs
-    │       │   └── leadership.rs
-    │       └── readers/
-    │           ├── mod.rs
-    │           ├── common.rs              ← 聚合、缓存、成本估算
-    │           ├── codex_state.rs         ← 新增：state_5.sqlite 读取
-    │           ├── codex_transcript.rs    ← Codex JSONL + 元数据富化
-    │           └── claude_transcript.rs   ← Claude Code JSONL（保留，待激活）
-    └── codexu-cli/
-        ├── Cargo.toml
-        └── src/
-            └── main.rs                    ← CLI 入口
+├── Cargo.toml                        # Rust workspace
+├── apps/codexu-tauri/
+│   ├── src-tauri/                    # 桌面窗口、IPC、刷新调度与应用配置
+│   └── web/                          # React/Vite Dashboard 与前端测试
+├── crates/
+│   ├── codexu-core/                  # Codex 数据读取、统计与缓存
+│   └── codexu-cli/                   # codexu-probe 数据探针
+└── scripts/                         # Windows 验证与原生视觉采集脚本
 ```
 
-## 后续开发方向
+## 开发环境
 
-1. 扩展 Windows 10 与不同 DPI 环境下的原生视觉验证。
-2. 逐项处理布局、数据边界、安装体验和验收证据等其他差异。
+需要 Windows、MSVC 构建工具及 Windows SDK、Rust/rustup、Node.js 22.12 或更新版本和 npm。运行桌面应用需要 WebView2 Runtime。
+
+以下命令从仓库根目录运行。Rust override 设置在 `windows/`，不改变全局默认 toolchain；Tauri CLI 版本与仓库发布脚本一致。
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rustfmt
+Push-Location windows
+rustup override set stable-x86_64-pc-windows-msvc
+cargo +stable-x86_64-pc-windows-msvc install tauri-cli --version 2.6.2 --locked
+Pop-Location
+
+npm --prefix windows/apps/codexu-tauri/web ci
+```
+
+## 本地运行
+
+### 桌面应用
+
+从仓库根目录运行：
+
+```powershell
+Push-Location windows/apps/codexu-tauri
+cargo +stable-x86_64-pc-windows-msvc tauri dev
+Pop-Location
+```
+
+Tauri 配置中的开发钩子会启动 Vite。该模式读取本机 Codex 数据；修改读取或刷新逻辑时，应注意保留原始日志和账户状态。
+
+### 数据探针
+
+只检查数据读取时，可以构建 CLI，无需启动桌面窗口。从仓库根目录运行：
+
+```powershell
+cargo +stable-x86_64-pc-windows-msvc build --release --manifest-path windows/Cargo.toml -p codexu-cli
+$env:RUST_LOG="info"
+.\windows\target\release\codexu-probe.exe --codex-root "$env:USERPROFILE\.codex" --summary
+```
+
+## 验证
+
+### Rust 与前端
+
+从仓库根目录运行：
+
+```powershell
+cargo +stable-x86_64-pc-windows-msvc test --manifest-path windows/Cargo.toml --workspace
+npm --prefix windows/apps/codexu-tauri/web run build
+npm --prefix windows/apps/codexu-tauri/web run test:contracts
+npm --prefix windows/apps/codexu-tauri/web run test:visual
+```
+
+常规 Dashboard UI 改动使用 Playwright 验证。默认运行使用合成 fixture，可在没有本机 Codex 历史的 runner 上复现。截图和 manifest 写入 Git 忽略的 `.local-artifacts/`。
+
+需要以本机只读聚合数据复核时，从仓库根目录运行：
+
+```powershell
+$env:CODEXU_VISUAL_LIVE="1"
+$env:CODEXU_VISUAL_SURFACE="inference"
+try {
+    npm --prefix windows/apps/codexu-tauri/web run test:visual
+} finally {
+    Remove-Item Env:CODEXU_VISUAL_LIVE, Env:CODEXU_VISUAL_SURFACE
+}
+```
+
+### 原生窗口验证
+
+需要验证真实 Tauri 窗口、HWND、DPI 或窗口层级时，使用[Windows 原生视觉工作流](../docs/windows-port/WINDOWS_NATIVE_VISUAL_WORKFLOW.md)。采集实例必须保持最大化、non-activating，并保留用户当前前台窗口；截图、日志和临时数据留在 `.local-artifacts/`。
+
+原生验证与 Playwright 的前端验证分别记录，不相互替代。开发和验证只能清理本任务启动并确认归属的进程。
+
+## 安装包构建
+
+[分发说明](../DISTRIBUTION.md)介绍 MSI/NSIS 构建、校验和签名边界；仓库入口是 [`scripts/build-windows-release.ps1`](../scripts/build-windows-release.ps1)。发布使用项目的发布流程，不在日常开发中修改版本号。

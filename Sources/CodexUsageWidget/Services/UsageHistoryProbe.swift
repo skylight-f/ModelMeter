@@ -54,7 +54,8 @@ enum UsageHistoryProbe {
             latest[runtime] = ["complete": value.complete, "details": value.hasDetails,
                 "tokens": value.local.lifetimeTokens, "todayTokens": value.local.todayTokens,
                 "sevenDayTokens": value.local.sevenDayTokens, "sources": value.local.threadCount,
-                "revision": value.revision, "fresh": value.observedAt >= context.now]
+                "revision": value.revision, "fresh": value.observedAt >= context.now,
+                "retainedHistorySources": value.retainedHistorySources]
             let elapsed = ProcessInfo.processInfo.systemUptime-started
             if elapsed-lastPrint>=2 || complete.count==2 {
                 lastPrint = elapsed

@@ -9,6 +9,7 @@ struct UsageArchivePresentation {
     var hasDetails = false
     var leadershipComplete = false
     var scope: RuntimeScope = .codex
+    var retainedHistorySources = 0
 }
 
 extension UsageIndexStore {
@@ -119,7 +120,10 @@ extension UsageIndexStore {
                 sevenDay: sevenModels.items, month: monthModels.items, thirtyDay: thirtyModels.items, lifetime: lifetimeModels.items,
                 sevenDayTrend: makeModelUsageTrendDays(usageByDay: modelTrendDays, dayStart: dayStart,
                     calendar: calendar, statistics: statistics)) : .empty)
-        return UsageArchivePresentation(local: local, observedAt: date, complete: row[2].text == "completeAtRevision",
-                                        revision: manifest.publicationRevision, hasDetails: includeDetails, scope: runtime == "codex" ? .codex : .claudeCode)
+        return UsageArchivePresentation(local: local, observedAt: date,
+                                        complete: ["completeAtRevision", "retainedHistory"].contains(row[2].text ?? ""),
+                                        revision: manifest.publicationRevision, hasDetails: includeDetails,
+                                        scope: runtime == "codex" ? .codex : .claudeCode,
+                                        retainedHistorySources: manifest.retainedSources ?? 0)
     }
 }

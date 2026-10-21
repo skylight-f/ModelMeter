@@ -13,6 +13,7 @@ struct UsageArchiveCursor: Codable {
     var dimension = ""
     var accumulated = UsageArchivedDay()
     var missingSources = 0
+    var retainedSources: Int? = nil
 }
 
 extension UsageIndexStore {
@@ -79,6 +80,10 @@ extension UsageIndexStore {
                        try observationIsCovered(source: source, revision: cut) {
                         try execute("INSERT INTO build_member(build_id,source_id,projection_id) VALUES (?,?,?)",
                             [.text(build), .text(source), .text(projection)])
+                    } else if let projection = try retainedProjection(source: source, context: context, revision: cut) {
+                        try execute("INSERT INTO build_member(build_id,source_id,projection_id) VALUES (?,?,?)",
+                            [.text(build), .text(source), .text(projection)])
+                        cursor.retainedSources = (cursor.retainedSources ?? 0) + 1
                     } else { cursor.missingSources += 1 }
                 }
                 if sources.isEmpty { cursor.stage = "days" }
@@ -98,10 +103,11 @@ extension UsageIndexStore {
                         let state = cursor.missingSources == 0 ? "ready" : "partial"
                         try execute("UPDATE report_build SET state=?,updated_at_ms=? WHERE id=?",
                             [.text(state), .integer(try usageIndexMilliseconds(now)), .text(build)])
-                        let coverage = cursor.missingSources == 0 ? "completeAtRevision" : "partial"
+                        let coverage = cursor.missingSources > 0 ? "partial"
+                            : ((cursor.retainedSources ?? 0) > 0 ? "retainedHistory" : "completeAtRevision")
                         let payload = String(decoding: try JSONEncoder().encode(UsageArchiveManifest(buildID: build,
                             publicationRevision: cursor.publicationRevision, inputRevision: cut,
-                            missingSources: cursor.missingSources)), as: UTF8.self)
+                            missingSources: cursor.missingSources, retainedSources: cursor.retainedSources)), as: UTF8.self)
                         try execute("""
                             INSERT INTO published_slice(build_id,day_key,context_id,domain,runtime,revision_id,coverage,observed_at_ms,payload,updated_at_ms)
                             SELECT b.id,b.day_key,b.context_id,'archive',b.runtime,?,?,r.committed_at_ms,?,? FROM report_build b
@@ -110,7 +116,8 @@ extension UsageIndexStore {
                               revision_id=excluded.revision_id,coverage=excluded.coverage,observed_at_ms=excluded.observed_at_ms,
                               payload=excluded.payload,updated_at_ms=excluded.updated_at_ms
                             WHERE excluded.revision_id>published_slice.revision_id
-                              AND (published_slice.coverage<>'completeAtRevision' OR excluded.coverage='completeAtRevision')
+                              AND (published_slice.coverage NOT IN ('completeAtRevision','retainedHistory')
+                                OR excluded.coverage IN ('completeAtRevision','retainedHistory'))
                             """, [.integer(cursor.publicationRevision), .text(coverage), .text(payload),
                                   .integer(try usageIndexMilliseconds(now)), .text(build)])
                         try execute("DELETE FROM revision_pin WHERE owner_id=?", [.text("report:" + build)])
@@ -174,4 +181,5 @@ struct UsageArchiveManifest: Codable {
     let publicationRevision: Int64
     let inputRevision: Int64
     let missingSources: Int
+    var retainedSources: Int? = nil
 }

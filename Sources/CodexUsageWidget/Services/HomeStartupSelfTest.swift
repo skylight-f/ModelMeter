@@ -82,6 +82,13 @@ enum HomeStartupSelfTest {
             coordinator.acceptHistoryArchive(recovered)
             expect(status(latest, .codex, .local)?.historyError == nil,
                    "a successful complete archive must clear the history error")
+            var retained = recovered
+            retained.retainedHistorySources = 3
+            coordinator.acceptHistoryArchive(retained)
+            expect(latest?.snapshot.runtime(for: .codex)?.snapshot.local?.todayTokens == 12,
+                   "verified retained history must allow new daily totals to replace stale cached values")
+            expect(status(latest, .codex, .local)?.label(.zh, kind: .local).contains("沿用本地索引") == true,
+                   "retained originals must be disclosed instead of claiming a fresh full reread")
             coordinator.acceptHistoryArchive(UsageArchivePresentation(local: makeRuntime(.codex, observedAt: observedAt, tokens: 431).snapshot.local!,
                 observedAt: observedAt, complete: true, revision: 3))
             expect(waitUntil { latest?.isRefreshing == false }, "slow quota must not hide a restored homepage")

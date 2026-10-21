@@ -90,7 +90,7 @@ extension UsageIndexStore {
             try execute("""
                 INSERT INTO source_generation(source_id,generation,parser_version,file_identity,checkpoint_offset,
                   observed_end,checkpoint_state,fingerprint,created_at_ms,updated_at_ms)
-                VALUES (?,?,4,?,0,?,?,'',?,?)
+                VALUES (?,?,5,?,0,?,?,'',?,?)
                 """, [.text(source), .integer(generation), .text(identity), .integer(targetEnd), .text(initialState),
                       .integer(try usageIndexMilliseconds(now)), .integer(try usageIndexMilliseconds(now))])
             try execute("INSERT INTO checkpoint_version VALUES (?,?,?,0,?)",
@@ -100,12 +100,13 @@ extension UsageIndexStore {
         }
     }
 
-    func checkpoint(source: String) throws -> UsageIndexCheckpoint? {
+    func checkpoint(source: String, activeOnly: Bool = false) throws -> UsageIndexCheckpoint? {
         let records = try rows("""
             SELECT generation,checkpoint_offset,observed_end,checkpoint_state,file_identity,
               (SELECT max(revision_id) FROM checkpoint_version c WHERE c.source_id=g.source_id AND c.generation=g.generation)
-            FROM source_generation g WHERE source_id=? AND valid_to IS NULL ORDER BY generation DESC LIMIT 1
-            """, [.text(source)], limit: 1)
+            FROM source_generation g WHERE source_id=? AND valid_to IS NULL
+              AND (?=0 OR valid_from IS NOT NULL) ORDER BY generation DESC LIMIT 1
+            """, [.text(source), .integer(activeOnly ? 1 : 0)], limit: 1)
         guard let row = records.first else { return nil }
         guard let generation = row[0].integer, let offset = row[1].integer, let end = row[2].integer,
               let state = row[3].text, let identity = row[4].text, let revision = row[5].integer,

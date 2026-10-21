@@ -1,34 +1,18 @@
 # codexU
 
+AgentDesk is a Swift macOS menu bar and desktop app based on codexU for tracking OpenAI Codex / ChatGPT Codex, Claude Code, and MimoCode quota, token usage, today's tasks, and local AI leadership. It keeps the information you check most in the menu bar and main window, so you can quickly see remaining quota, reset times, daily progress, and how much AI labor one person is directing.
+
+A [Windows adaptation](docs/WINDOWS.en.md), built with Tauri + Rust, provides a subset of the macOS app’s Codex features. Feature and usage descriptions below focus on the macOS app.
+
 ![codexU v1.2.0 AI Leadership assessment model](docs/screenshot-v1.2.0-ai-leadership.png)
 
 ## A First-of-Its-Kind AI Leadership Assessment Model
-
-codexU v1.3.2 restores macOS quota reads after the ChatGPT upgrade and improves history loading with local incremental indexing, bounded home summaries, and expired report cleanup. The independent Windows x86_64 Tauri Dashboard remains available; usage and task data stay local.
 
 - **See the AI organization at a glance:** score, 28-day led agents, AI hours, and peak concurrency sit beside a live command-radius orbit driven by today's agents.
 - **No token-based score inflation:** only locally verifiable or derived worker lifecycles, parent-child relationships, concurrency, and autonomous runs count. Unreliable cost, delivery, and estimated intervals stay outside the score.
 - **Codex + Claude Code, evaluated together:** AI leadership represents the complete workforce you direct, without runtime filters or naïve addition of per-project peaks.
 - **Seven memorable ranks:** a fixed 0–100 progression, seven badge identities, and a living orbit turn an explainable score into a recognizable growth marker.
 - **Local and private:** evaluation stays on your Mac and does not upload usage, threads, paths, logs, or account data.
-
-> [!IMPORTANT]
-> **Upgrade to v1.3.2 or later.** v1.3.2 supports the new bundled ChatGPT CLI layout and fixes macOS history-cache cleanup and preservation of complete statistics. [Download the latest release](https://github.com/shanggqm/codexU/releases/latest).
-
-codexU is a macOS menu bar and desktop app for tracking OpenAI Codex / ChatGPT Codex, Claude Code, and MimoCode quota availability, token usage, today's tasks, and local AI leadership. It keeps the information you check most in the menu bar and main window, so you can quickly see remaining quota, reset times, daily progress, and how much AI labor one person is directing.
-
-## Windows Release
-
-The current Windows x86_64 desktop version is available in the [GitHub v1.3.2 Release](https://github.com/shanggqm/codexU/releases/tag/v1.3.2) as an independent Tauri Dashboard in both MSI and NSIS formats:
-
-- `codexU-1.3.2-windows-x86_64.msi`: Windows Installer package.
-- `codexU-1.3.2-windows-x86_64-setup.exe`: NSIS setup wizard.
-- Windows 10/11 x86_64 is supported; Windows ARM64 is not packaged yet.
-- Verification note: this Windows V0 native visual matrix and shell-lifecycle evidence was collected on a host classified as Windows 11 by build `26200`; Windows 10 remains a supported target but was not observed in this run.
-- The Windows version reads local data under `%USERPROFILE%\.codex\` and preserves the local-first privacy boundary. It does not upload usage, threads, paths, logs, or account data.
-- The Windows version currently supports Codex only; Claude Code is not supported yet.
-
-The Windows version is an independent Tauri desktop implementation. The public Windows installers are not code-signed by the repository's default workflow, so Windows may show a security prompt on first launch. Windows and macOS continue to evolve as separate implementations, so their feature coverage is not yet identical.
 
 ![codexU v1.1.0 palette gallery, settings, and main window](docs/screenshot-v1.1.0-palette-gallery.png)
 
@@ -74,12 +58,6 @@ The Windows version is an independent Tauri desktop implementation. The public W
 - Checks GitHub Releases for newer versions by default, including beta releases, and offers the DMG that matches the current Mac architecture. It does not silently download or install updates, and automatic checks can be turned off.
 - Reads data locally and does not upload usage, threads, or account data to a third-party service.
 
-## Value progress
-
-Value progress estimates the current month's API-equivalent value from locally parsed Codex usage. Each request is priced with its recorded model and service tier, splitting input into ordinary uncached input, cache writes, and cached input before adding output-token cost. Recorded `priority` or `fast` requests use the published Fast mode API rates. Models with long-context pricing use the published long-context rates when one request exceeds 272K input tokens. Reasoning effort is not multiplied separately because reasoning tokens are already included in output usage. Prices come from OpenAI's live [API pricing page](https://developers.openai.com/api/docs/pricing) and the corresponding model pages.
-
-GPT-5.3-Codex-Spark remains a research preview without a final published rate. Spark and unknown models therefore use the GPT-5.5 reference rate and display an `≈` marker instead of being presented as officially priced. The progress endpoint remains a stable reference scale: `200M tokens/day × 30 days`, using a 30% ordinary input / 50% cached input / 20% output mix at about `$7.75 / 1M tokens`, or roughly `$46,500`. The bar is nonlinear after Pro 200, so its width is useful for scanning progress but is not a linear dollar ratio. API-equivalent value is an estimate, not an invoice or rebate.
-
 ## Keyboard Shortcuts
 
 - `Command + U`: shows or hides the main window by default and can be customized in Settings. If the window is minimized, the shortcut restores it and brings it forward.
@@ -107,6 +85,8 @@ codexU needs access to local Codex data under `~/.codex/`. When Claude Code or M
 
 ## Install
 
+### macOS
+
 Download the DMG for your Mac architecture from GitHub Releases:
 
 - Apple Silicon: `AgentDesk-<version>-mac-arm64.dmg`
@@ -121,14 +101,20 @@ After installation, codexU checks GitHub Releases for new versions at most once 
 
 ### Windows
 
-Download a Windows x86_64 installer from the [latest GitHub Release](https://github.com/shanggqm/codexU/releases/latest):
+Download a Windows x86_64 installer from the [v1.4.0 Release](https://github.com/shanggqm/codexU/releases/tag/v1.4.0):
 
 - MSI: `codexU-<version>-windows-x86_64.msi`
 - NSIS: `codexU-<version>-windows-x86_64-setup.exe`
 
-Run the installer and follow its setup wizard. Each installer has a matching `.sha256` checksum file; see [DISTRIBUTION.md](DISTRIBUTION.md) for build, verification, and current release limitations.
+Choose either installer, double-click it, and follow the setup wizard. Install and use Codex locally first so it can generate usage data.
+
+The Windows installers are not code-signed, so Windows may show a security prompt on first launch. Each installer has a matching `.sha256` checksum file. See [DISTRIBUTION.md](DISTRIBUTION.md) for verification instructions.
+
+See the [Windows guide](docs/WINDOWS.en.md) for supported features and contribution links.
 
 ## Requirements
+
+### macOS
 
 - macOS 13 or later.
 - A local Codex installation.
@@ -140,7 +126,7 @@ Run the installer and follow its setup wizard. Each installer has a matching `.s
 
 ### Windows
 
-- Windows 10 or later (x86_64).
+- Windows 10/11 (x86_64). Verified on Windows 11; Windows 10 has not been tested on a physical machine.
 - Codex installed locally, with local data generated under `%USERPROFILE%\.codex\`.
 - The Windows version currently supports Codex only; Windows ARM64 is not currently in the release scope.
 
@@ -185,17 +171,17 @@ make release-all
 Release artifacts are written to `dist/`, for example:
 
 ```text
-dist/AgentDesk-1.3.2-mac-arm64.dmg
-dist/AgentDesk-1.3.2-mac-arm64.dmg.sha256
-dist/AgentDesk-1.3.2-mac-x86_64.dmg
-dist/AgentDesk-1.3.2-mac-x86_64.dmg.sha256
+dist/AgentDesk-1.4.0-mac-arm64.dmg
+dist/AgentDesk-1.4.0-mac-arm64.dmg.sha256
+dist/AgentDesk-1.4.0-mac-x86_64.dmg
+dist/AgentDesk-1.4.0-mac-x86_64.dmg.sha256
 ```
 
 For Developer ID signing and notarization, see [DISTRIBUTION.md](DISTRIBUTION.md).
 
 ## Data Sources
 
-- Executable discovery: resolve ChatGPT/Codex by bundle identity, supporting the nested `codex-cli/CodexCLI.app`, `codex-cli/bin/codex`, legacy app layouts, and standard CLI locations.
+- Executable discovery: resolve ChatGPT/Codex by bundle identity, supporting the nested `codex-cli/CodexCLI.app`, `codex-cli/bin/codex`, legacy app layouts, and standard CLI locations. macOS preserves their existing selection order and checks `~/.local/bin/codex` only when all of them are unavailable.
 - Account and quota: `codex app-server` JSON-RPC methods `account/read`, `account/rateLimits/read`, and `account/usage/read`.
 - Local token totals: `~/.codex/state_5.sqlite`.
 - Detailed token splits: `token_count` events in `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex/archived_sessions/*.jsonl`.

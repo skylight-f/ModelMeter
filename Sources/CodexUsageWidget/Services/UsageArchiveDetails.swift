@@ -21,11 +21,11 @@ extension UsageIndexStore {
         let cut = manifest.inputRevision
         let effective = """
             WITH effective AS (
-              SELECT f.*,m.projection_id FROM fact f JOIN build_member m ON m.source_id=f.source_id AND m.build_id=?
+              SELECT f.*,m.projection_id,p.dependency_revision dependency_cut FROM fact f JOIN build_member m ON m.source_id=f.source_id AND m.build_id=?
               JOIN source_projection p ON p.id=m.projection_id AND p.generation=f.generation
-              WHERE f.commit_revision<=? AND f.operation='upsert'
+              WHERE f.commit_revision<=? AND f.commit_revision<=p.input_revision AND f.operation='upsert'
               AND NOT EXISTS (SELECT 1 FROM fact n WHERE n.source_id=f.source_id AND n.generation=f.generation
-                AND n.kind=f.kind AND n.logical_key=f.logical_key AND n.commit_revision<=?
+                AND n.kind=f.kind AND n.logical_key=f.logical_key AND n.commit_revision<=? AND n.commit_revision<=p.input_revision
                 AND (n.commit_revision>f.commit_revision OR (n.commit_revision=f.commit_revision AND n.sequence>f.sequence))))
             """
         let bindings: [UsageSQLValue] = [.text(build), .integer(cut), .integer(cut)]
@@ -107,8 +107,7 @@ extension UsageIndexStore {
                 json_extract(payload,'$.inference._0.outputTokens') output,
                 json_extract(payload,'$.inference._0.reasoningOutputTokens') reasoning,occurred_at_ms completed
                 FROM ranked r WHERE sample_number>coalesce((SELECT inference_prefix FROM dependency_version d
-                  WHERE d.child_source_id=r.source_id AND d.child_generation=r.generation AND d.valid_from<=\(cut)
-                    AND (d.valid_to IS NULL OR d.valid_to>\(cut))),0))
+                  WHERE d.child_source_id=r.source_id AND d.child_generation=r.generation AND d.valid_from=r.dependency_cut),0))
             """
         guard let earliest = try rows(samples + " SELECT min(completed) FROM samples WHERE duration>=0.1 AND output>0", bindings, limit: 1).first?.first?.number else { return nil }
         let recorded = try rows("SELECT value FROM index_meta WHERE key='inference-recording-start'",limit:1).first?.first?.text.flatMap(Double.init)

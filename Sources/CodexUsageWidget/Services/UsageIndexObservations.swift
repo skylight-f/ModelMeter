@@ -26,7 +26,7 @@ extension UsageIndexStore {
     }
 
     func observeSource(source: String, identity: String, targetEnd: Int64, status: String, now: Date) throws {
-        guard targetEnd >= 0, ["readable", "missing", "changed", "unreadable"].contains(status) else { throw UsageIndexError.cacheInvalid }
+        guard targetEnd >= 0, ["readable", "missing", "incomplete", "changed", "unreadable"].contains(status) else { throw UsageIndexError.cacheInvalid }
         try transaction {
             let previous = try rows("SELECT file_identity,target_end,status FROM source_observation WHERE source_id=? ORDER BY revision_id DESC LIMIT 1",
                                     [.text(source)], limit: 1).first
@@ -49,5 +49,21 @@ extension UsageIndexStore {
                 """, [.text(source), .integer(revision), .integer(revision), .integer(revision)], limit: 1).first,
               let target = observation[1].integer, let offset = generation[1].integer else { return false }
         return observation[0] == generation[0] && offset >= target
+    }
+
+    /// Missing originals may retain verified contributions, never an uncommitted
+    /// generation or a projection from another statistics/price context.
+    func retainedProjection(source: String, context: String, revision: Int64) throws -> String? {
+        guard let status = try rows("SELECT status FROM source_observation WHERE source_id=? AND revision_id<=? ORDER BY revision_id DESC LIMIT 1",
+                                    [.text(source), .integer(revision)], limit: 1).first?.first?.text,
+              ["missing", "incomplete"].contains(status) else { return nil }
+        return try rows("""
+            SELECT p.id FROM source_projection p JOIN source s ON s.id=p.source_id AND s.runtime='codex'
+            JOIN source_generation g
+              ON g.source_id=p.source_id AND g.generation=p.generation
+            WHERE p.context_id=? AND p.source_id=? AND p.state='ready' AND p.input_revision<=?
+              AND g.valid_from<=? AND (g.valid_to IS NULL OR g.valid_to>?)
+            ORDER BY p.input_revision DESC LIMIT 1
+            """, [.text(context), .text(source), .integer(revision), .integer(revision), .integer(revision)], limit: 1).first?.first?.text
     }
 }

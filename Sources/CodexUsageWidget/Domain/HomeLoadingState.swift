@@ -17,6 +17,7 @@ struct HomeLoadStatus: Equatable {
     // remains usable while the next refresh is waiting or has failed.
     var hasDetails: Bool = false
     var historyError: UsageIndexError?
+    var retainedHistorySources = 0
 
     var isWaiting: Bool { phase == .waiting || phase == .refreshing }
 
@@ -44,6 +45,9 @@ struct HomeLoadStatus: Equatable {
             default:
                 return language.text("历史读取失败 · 稍后重试", "History read failed · retrying")
             }
+        }
+        if retainedHistorySources > 0 {
+            return language.text("已更新 · 部分历史沿用本地索引", "Updated · some history retained from local index")
         }
         switch phase {
         case .waiting:

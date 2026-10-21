@@ -2218,7 +2218,7 @@ private func normalizedMimoInferenceEffort(_ value: String?) -> String? {
 
 private func estimatedMimoReferenceCost(
     tokens: TokenBreakdown,
-    price: ModelTokenPrice
+    price: ModelUsageTokenPrice
 ) -> Double? {
     guard price.inputPerMillion > 0 || price.cachedInputPerMillion > 0 || price.outputPerMillion > 0 else {
         return nil

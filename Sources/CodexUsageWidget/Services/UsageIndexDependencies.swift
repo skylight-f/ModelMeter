@@ -24,12 +24,20 @@ struct UsagePrefixBinding: Codable, Equatable {
 }
 
 extension UsageIndexStore {
+    /// A vanished parent's abandoned staging generation cannot hide the committed
+    /// prefix needed to deduplicate a newly created, readable fork.
+    func dependencyCheckpoint(source: String) throws -> UsageIndexCheckpoint? {
+        let status = try rows("SELECT status FROM source_observation WHERE source_id=? ORDER BY revision_id DESC LIMIT 1",
+                              [.text(source)], limit: 1).first?.first?.text
+        return try checkpoint(source: source, activeOnly: ["missing", "incomplete"].contains(status ?? ""))
+    }
+
     func comparePrefix(child: String, parent: String, kind: String, revision: Int64,
                        cursor: UsagePrefixCursor, maximumPairs: Int = 100) throws -> UsagePrefixCursor {
         guard ["token", "inference"].contains(kind), (1...100).contains(maximumPairs) else {
             throw UsageIndexError.resourceLimited
         }
-        guard let childCheckpoint = try checkpoint(source: child), let parentCheckpoint = try checkpoint(source: parent),
+        guard let childCheckpoint = try dependencyCheckpoint(source: child), let parentCheckpoint = try dependencyCheckpoint(source: parent),
               childCheckpoint.revision <= revision, parentCheckpoint.revision <= revision,
               let childMetadata = try metadata(source: child, revision: revision),
               let parentMetadata = try metadata(source: parent, revision: revision) else { throw UsageIndexError.sourceChanged }
@@ -97,8 +105,8 @@ extension UsageIndexStore {
                 try metadata(source: child, revision: tokenBinding.revision)?.value.parentLogicalID == parentLogicalID else {
                 throw UsageIndexError.sourceChanged
             }
-            guard try checkpoint(source: child)?.revision == expectedChild.revision,
-                  try checkpoint(source: parent)?.revision == expectedParent.revision,
+            guard try dependencyCheckpoint(source: child)?.revision == expectedChild.revision,
+                  try dependencyCheckpoint(source: parent)?.revision == expectedParent.revision,
                   try scalar("SELECT max(valid_from) FROM source_metadata_version WHERE source_id=?", [.text(child)]) == childMetadataRevision,
                   try scalar("SELECT max(valid_from) FROM source_metadata_version WHERE source_id=?", [.text(parent)]) == parentMetadataRevision else {
                 throw UsageIndexError.sourceChanged

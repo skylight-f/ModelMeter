@@ -245,7 +245,8 @@ final class UsageRefreshCoordinator {
             let local = result.local.preservingDetails(from: old.snapshot.local, when: !result.hasDetails)
             runtimes[scope] = runtimeWith(old, local: local, taskBoard: old.snapshot.taskBoard, observedAt: result.observedAt)
             statuses[key] = HomeLoadStatus(phase: .ready, observedAt: result.observedAt,
-                hasDetails: result.hasDetails || statuses[key]?.hasDetails == true)
+                hasDetails: result.hasDetails || statuses[key]?.hasDetails == true,
+                retainedHistorySources: result.retainedHistorySources)
         } else {
             statuses[key, default: HomeLoadStatus()].phase = .background
         }

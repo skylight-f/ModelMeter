@@ -91,6 +91,19 @@ enum UsageIndexWorkerSelfTest {
             if let halfFailure { throw halfFailure }
             let tail=try FileHandle(forWritingTo:path);try tail.seekToEnd();try tail.write(contentsOf:Data([10]));try tail.close()
             guard try index()<256*1024,try total()==175 else { throw UsageIndexError.databaseFailure }
+            // Missing originals keep committed facts and finish their parse job;
+            // they must not loop forever or discard history during a parser upgrade.
+            try FileManager.default.removeItem(at: path)
+            guard try index() == 0, try total() == 175 else { throw UsageIndexError.databaseFailure }
+            do {
+                let store = try UsageIndexStore(directory: directory)
+                guard try store.rows("SELECT status FROM source_observation ORDER BY revision_id DESC LIMIT 1", limit: 1).first?.first?.text == "missing" else {
+                    throw UsageIndexError.databaseFailure
+                }
+                try store.execute("UPDATE job SET retry_at_ms=0 WHERE kind='parse'")
+            }
+            try bytes.write(to: path, options: .atomic)
+            guard try index() > 0, try total() == 175 else { throw UsageIndexError.databaseFailure }
             print("history worker: cold ingestion, zero-body restart, atomic replacement and append parity passed")
             return true
         } catch {

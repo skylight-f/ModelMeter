@@ -26,7 +26,11 @@ extension UsageIndexStore {
     /// Inventory refreshes are level-triggered. Re-aging already queued work on every
     /// scan can starve the same older sources forever while a large backfill is running.
     func enqueueDiscoveredSource(_ source: String, priority: Int, now: Date) throws {
-        let state = try rows("SELECT status FROM job WHERE dedup_key=?", [.text("parse:"+source)], limit:1).first?.first?.text
+        let row = try rows("SELECT status,retry_at_ms FROM job WHERE dedup_key=?", [.text("parse:"+source)], limit:1).first
+        let state = row?.first?.text
+        // A missing original is not an unfinished parse. Keep its indexed history and
+        // retry periodically without redispatching hundreds of absent files every scan.
+        if state == "done", let retry = row?[1].integer, retry > (try usageIndexMilliseconds(now)) { return }
         if state == "queued" || state == "running" {
             try execute("UPDATE job SET priority=min(priority,?),retry_at_ms=NULL WHERE dedup_key=?",[.integer(Int64(priority)),.text("parse:"+source)])
         } else {

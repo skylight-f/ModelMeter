@@ -41,21 +41,20 @@ extension UsageIndexStore {
         let kind = runtime == "codex" ? "token" : "claudeToken"
         let query = """
             WITH effective AS (
-              SELECT f.*,json_extract(v.payload,'$.model') fallback_model
+              SELECT f.*,p.dependency_revision dependency_cut,json_extract(v.payload,'$.model') fallback_model
               FROM fact f JOIN build_member m ON m.source_id=f.source_id AND m.build_id=?
               JOIN source_projection p ON p.id=m.projection_id AND p.generation=f.generation
-              LEFT JOIN source_metadata_version v ON v.source_id=f.source_id AND v.valid_from<=\(cut)
-                AND (v.valid_to IS NULL OR v.valid_to>\(cut))
-              WHERE f.kind=? AND f.commit_revision<=\(cut) AND f.operation='upsert'
+              LEFT JOIN source_metadata_version v ON v.source_id=f.source_id AND v.valid_from<=p.input_revision
+                AND (v.valid_to IS NULL OR v.valid_to>p.input_revision)
+              WHERE f.kind=? AND f.commit_revision<=\(cut) AND f.commit_revision<=p.input_revision AND f.operation='upsert'
               AND NOT EXISTS (SELECT 1 FROM fact n WHERE n.source_id=f.source_id AND n.generation=f.generation
-                AND n.kind=f.kind AND n.logical_key=f.logical_key AND n.commit_revision<=\(cut)
+                AND n.kind=f.kind AND n.logical_key=f.logical_key AND n.commit_revision<=\(cut) AND n.commit_revision<=p.input_revision
                 AND (n.commit_revision>f.commit_revision OR (n.commit_revision=f.commit_revision AND n.sequence>f.sequence)))),
               ranked AS (SELECT *,row_number() OVER(PARTITION BY source_id ORDER BY logical_key) ordinal FROM effective)
             SELECT source_id,logical_key,payload,fallback_model FROM ranked r
             WHERE occurred_at_ms>=? AND occurred_at_ms<=?
               AND (r.kind<>'token' OR ordinal>coalesce((SELECT token_prefix FROM dependency_version d
-                WHERE d.child_source_id=r.source_id AND d.child_generation=r.generation AND d.valid_from<=\(cut)
-                AND (d.valid_to IS NULL OR d.valid_to>\(cut))),0))
+                WHERE d.child_source_id=r.source_id AND d.child_generation=r.generation AND d.valid_from=r.dependency_cut),0))
               AND (source_id>? OR (source_id=? AND logical_key>?))
             ORDER BY source_id,logical_key LIMIT 256
             """

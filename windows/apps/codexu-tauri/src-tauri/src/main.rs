@@ -4,12 +4,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::Manager;
-use tracing::info;
+use tauri::{Emitter, Manager};
+use tracing::{info, warn};
 
 mod app_state;
 mod commands;
+mod history_summary;
 mod tray;
+mod visual_power;
 
 use app_state::AppState;
 
@@ -124,6 +126,11 @@ fn main() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Err(error) = tray::show_main_window(app) {
+                warn!(error = %error, "Could not restore main window for secondary launch");
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let background_capture = is_background_capture();
@@ -138,12 +145,21 @@ fn main() {
             info!("App data dir: {}", app_data_dir.display());
 
             let state = Arc::new(AppState::new(app_data_dir));
+            let mut changes = state.subscribe_changes();
+            let event_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while changes.changed().await.is_ok() {
+                    let revision = *changes.borrow_and_update();
+                    let _ = event_app.emit("usage:updated", revision);
+                }
+            });
             let initial_language = state
                 .config
                 .try_read()
                 .map(|config| config.language.resolved(app_state::ResolvedLanguage::En))
                 .unwrap_or(app_state::ResolvedLanguage::En);
             app.manage(state.clone());
+            app.manage(visual_power::VisualPower::new(app.handle().clone()));
 
             // Hide main window to tray on close instead of quitting.
             if let Some(window) = app.get_webview_window("main") {
@@ -171,6 +187,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::usage::get_local_usage,
+            commands::usage::get_usage_state,
             commands::usage::refresh_usage,
             commands::usage::clear_cache,
             commands::settings::get_settings,
@@ -178,9 +195,17 @@ fn main() {
             commands::settings::open_settings_window,
             commands::settings::sync_runtime_language,
             tray_show_main_window,
+            visual_power::get_visual_power_save,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(power) = app.try_state::<visual_power::VisualPower>() {
+                    power.shutdown();
+                }
+            }
+        });
 }
 
 #[tauri::command]
