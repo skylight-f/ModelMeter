@@ -2,6 +2,8 @@ name: Build release packages
 
 on:
   push:
+    branches:
+      - develop
     tags:
       - "v*"
   workflow_dispatch:
@@ -29,12 +31,18 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: release-packages-${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+
 jobs:
   resolve-version:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push' && github.ref_type == 'branch'
       - id: version
         shell: bash
         env:
@@ -42,10 +50,11 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           REF_NAME: ${{ github.ref_name }}
           CANDIDATE_RUN: ${{ inputs.candidate_run }}
-          INPUT_PLATFORM: ${{ inputs.platform }}
         run: |
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             version="$INPUT_VERSION"
+          elif [[ "$GITHUB_REF_TYPE" == "branch" ]]; then
+            version="$(python3 -c 'import plistlib; print(plistlib.load(open("Resources/Info.plist", "rb"))["CFBundleShortVersionString"])')"
           else
             version="${REF_NAME#v}"
           fi
@@ -62,7 +71,7 @@ jobs:
   macos:
     if: github.event_name != 'workflow_dispatch' || inputs.platform != 'windows'
     needs: resolve-version
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,10 +120,10 @@ jobs:
         with:
           name: codexu-macos-${{ needs.resolve-version.outputs.version }}
           path: |
-            dist/codexU-${{ needs.resolve-version.outputs.version }}-mac-arm64.dmg
-            dist/codexU-${{ needs.resolve-version.outputs.version }}-mac-arm64.dmg.sha256
-            dist/codexU-${{ needs.resolve-version.outputs.version }}-mac-x86_64.dmg
-            dist/codexU-${{ needs.resolve-version.outputs.version }}-mac-x86_64.dmg.sha256
+            dist/AgentDesk-${{ needs.resolve-version.outputs.version }}-mac-arm64.dmg
+            dist/AgentDesk-${{ needs.resolve-version.outputs.version }}-mac-arm64.dmg.sha256
+            dist/AgentDesk-${{ needs.resolve-version.outputs.version }}-mac-x86_64.dmg
+            dist/AgentDesk-${{ needs.resolve-version.outputs.version }}-mac-x86_64.dmg.sha256
             dist/manifest-macos.json
           if-no-files-found: error
       - name: Upload macOS acceptance evidence
@@ -211,8 +220,8 @@ jobs:
         with:
           name: codexu-release-${{ needs.resolve-version.outputs.version }}
           path: |
-            dist/codexU-${{ needs.resolve-version.outputs.version }}-mac-arm64.dmg*
-            dist/codexU-${{ needs.resolve-version.outputs.version }}-mac-x86_64.dmg*
+            dist/AgentDesk-${{ needs.resolve-version.outputs.version }}-mac-arm64.dmg*
+            dist/AgentDesk-${{ needs.resolve-version.outputs.version }}-mac-x86_64.dmg*
             dist/windows/codexU-${{ needs.resolve-version.outputs.version }}-windows-x86_64.msi*
             dist/windows/codexU-${{ needs.resolve-version.outputs.version }}-windows-x86_64-setup.exe*
           if-no-files-found: error

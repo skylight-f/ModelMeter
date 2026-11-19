@@ -29,7 +29,7 @@ codexU reads:
 - the optional local MimoCode database, by default `~/.local/share/mimocode/mimocode.db`, for structured message, session, project, part, task, model/provider, token, timing, and upstream cost-estimate metadata
 - local `SKILL.md` files explicitly referenced by MimoCode Skill records, only to calculate static byte and token estimates
 - valid `.mimocode/scheduled_tasks.json` files under recognized MimoCode projects, limited to the identifiers, kinds, cadence, creation time, and last-run metadata needed to show scheduled tasks; prompt values are used only for structural validation and are never displayed or persisted
-- optional `~/Library/Caches/codexU/update-check.json` for cached GitHub Release update metadata
+- optional `~/Library/Caches/codexU/agentdesk-update-check.json` for cached GitHub Release update metadata
 
 It should not upload local usage, transcript, task, thread, account, Skill, database, or path data to a third-party service. Runtime parsing must not expose or retain prompt text, assistant response text, general tool arguments, tool output, or raw logs. MimoCode parsing must not read, display, or export access tokens, refresh tokens, or other account secrets; only the minimum structured fields needed for the visible local statistics are in scope. A referenced `SKILL.md` body may be read locally to calculate static size and token estimates, but must not be displayed, persisted, or included in diagnostics.
 
@@ -37,7 +37,7 @@ The non-zero upstream USD estimate in MimoCode `message.data.cost` and any local
 
 ## Network Scope
 
-codexU is local-first. The update checker may request public GitHub Release metadata from `https://api.github.com/repos/shanggqm/codexU/releases` during automatic checks when enabled or when the user manually checks for updates.
+codexU is local-first. The update checker may request public GitHub Release metadata from `https://api.github.com/repos/skylight-f/ModelMeter/releases` during automatic checks when enabled or when the user manually checks for updates.
 
 Update requests must not include local usage, transcript, task, thread, account, database, Skill, path, prompt, response, tool argument, or tool output data. The update checker may send standard HTTPS headers such as `User-Agent` and `If-None-Match` for ETag caching.
 

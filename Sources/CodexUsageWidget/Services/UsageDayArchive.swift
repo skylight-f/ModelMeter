@@ -120,6 +120,21 @@ extension UsageIndexStore {
                                 OR excluded.coverage IN ('completeAtRevision','retainedHistory'))
                             """, [.integer(cursor.publicationRevision), .text(coverage), .text(payload),
                                   .integer(try usageIndexMilliseconds(now)), .text(build)])
+                        if state == "partial" {
+                            // Publish today's available data separately from the historical snapshot.
+                            try execute("""
+                                INSERT INTO published_slice(build_id,day_key,context_id,domain,runtime,revision_id,coverage,observed_at_ms,payload,updated_at_ms)
+                                SELECT b.id,b.day_key,b.context_id,'archive-today',b.runtime,?,'partial',r.committed_at_ms,?,?
+                                FROM report_build b JOIN revision r ON r.id=b.cut_revision WHERE b.id=?
+                                ON CONFLICT(context_id,domain,runtime) DO UPDATE SET build_id=excluded.build_id,day_key=excluded.day_key,
+                                  revision_id=excluded.revision_id,observed_at_ms=excluded.observed_at_ms,payload=excluded.payload,updated_at_ms=excluded.updated_at_ms
+                                WHERE excluded.revision_id>published_slice.revision_id
+                                """, [.integer(cursor.publicationRevision), .text(payload), .integer(try usageIndexMilliseconds(now)), .text(build)])
+                        } else {
+                            try execute("""
+                                DELETE FROM published_slice WHERE context_id=? AND runtime=? AND domain='archive-today' AND revision_id<=?
+                                """, [.text(context), .text(runtime), .integer(cursor.publicationRevision)])
+                        }
                         try execute("DELETE FROM revision_pin WHERE owner_id=?", [.text("report:" + build)])
                         return true
                     }

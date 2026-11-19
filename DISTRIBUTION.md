@@ -118,6 +118,8 @@ This reruns the memory-risk gate and validates version/document consistency, rel
 
 ## Dual-platform release workflow
 
+A push to `develop` builds both macOS DMGs and Windows installers using the version in `Resources/Info.plist`. The workflow verifies the checksums and uploads the bundled installers to Actions as `codexu-release-<version>`. A newer push cancels an older automatic build on the same branch. These builds do not publish a GitHub Release.
+
 After updating the version and release notes, run the existing macOS package gate on a Mac:
 
 ```sh

@@ -984,16 +984,16 @@ final class UsageStore: ObservableObject {
         return homeStatuses[HomeDataKey(scope: effectiveScope, kind: kind)] ?? HomeLoadStatus()
     }
 
-    func homeStatusText(kind: HomeDataKind, language: WidgetLanguage) -> String {
+    func homeStatusText(kind: HomeDataKind, language: WidgetLanguage, includeDate: Bool = false) -> String {
         let status = homeStatus(kind: kind)
         let label = status.label(language, kind: kind)
-        guard let date = status.observedAt else { return label }
-        return "\(label) · \(timeOnly(date, language: language))"
+        guard let date = status.todayPreview?.observedAt ?? status.observedAt else { return label }
+        return "\(label) · \(timeOnly(date, language: language, includeDate: includeDate))"
     }
 
     func homeUpdateSummary(language: WidgetLanguage) -> String {
-        let quota = homeStatusText(kind: .quota, language: language)
-        let local = homeStatusText(kind: .local, language: language)
+        let quota = homeStatusText(kind: .quota, language: language, includeDate: true)
+        let local = homeStatusText(kind: .local, language: language, includeDate: true)
         return language.text("额度：\(quota) · 统计：\(local)", "Quota: \(quota) · Usage: \(local)")
     }
 
@@ -4846,6 +4846,8 @@ struct UsageWidgetView: View {
     private var usageOverviewSection: some View {
         let showsQuotaOverview = store.selectedRuntimeScope != .mimoCode
         let costAvailability = snapshot.local?.detailedUsage?.resolvedCostAvailability ?? .allAvailable
+        let todayPreview = store.homeStatus(kind: .local).todayPreview
+        let todayUsage = todayPreview?.usage ?? snapshot.local?.detailedUsage?.today
         return HStack(alignment: .top, spacing: 14) {
             LeadershipCommandRadiusButton(
                 snapshot: store.multiRuntimeSnapshot.leadership,
@@ -4885,15 +4887,16 @@ struct UsageWidgetView: View {
                 HStack(spacing: 12) {
                     DetailedTokenMetricCard(
                         title: language.text("今日", "Today"),
-                        systemName: "sun.max.fill",
-                        usage: snapshot.local?.detailedUsage?.today,
+                        systemName: todayPreview == nil ? "sun.max.fill" : "clock.arrow.circlepath",
+                        usage: todayUsage,
                         fallbackTokens: snapshot.local?.todayTokens,
                         language: language,
                         estimatedCostText: overviewCostText(
-                            usage: snapshot.local?.detailedUsage?.today,
-                            modelItems: snapshot.local?.modelUsage.today ?? [],
+                            usage: todayUsage,
+                            modelItems: todayPreview?.models ?? snapshot.local?.modelUsage.today ?? [],
                             costAvailable: costAvailability.today
-                        )
+                        ),
+                        updating: todayPreview != nil
                     )
                     DetailedTokenMetricCard(
                         title: language.text("近 7 天", "Last 7 days"),
@@ -5006,7 +5009,9 @@ struct UsageWidgetView: View {
                 window: $settings.usageTrendWindow
             )
         case .models:
-            ModelUsagePanel(modelUsage: snapshot.local?.modelUsage ?? .empty, language: language)
+            ModelUsagePanel(modelUsage: snapshot.local?.modelUsage ?? .empty, language: language,
+                            todayPreview: store.homeStatus(kind: .local).todayPreview,
+                            historicalDetailsReady: store.homeStatus(kind: .local).hasDetails)
         case .inference:
             TodayInferencePerformanceCard(
                 history: snapshot.local?.inferencePerformance,
@@ -5032,7 +5037,8 @@ struct UsageWidgetView: View {
     }
 
     private var historyDetailsReady: Bool {
-        store.homeStatus(kind: selectedDashboardTab == .leadership ? .leadership : .local).hasDetails
+        let status = store.homeStatus(kind: selectedDashboardTab == .leadership ? .leadership : .local)
+        return status.hasDetails || (selectedDashboardTab == .models && status.todayPreview != nil)
     }
 
     private var taskBoardContent: some View {
@@ -5061,6 +5067,7 @@ struct UsageWidgetView: View {
             Text(store.homeUpdateSummary(language: language))
                 .font(.system(size: 10, weight: .medium))
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .foregroundStyle(.secondary)
                 .help(dataTrustHelp)
             if let shortcut = settings.globalShortcut {
@@ -5114,7 +5121,8 @@ struct UsageWidgetView: View {
             let quality = trend.sourceQuality == .approximate ? language.text("粗略统计", "Approx.") : language.text("精细统计", "Detailed")
             return language.text("\(trend.activeDayCount) 活跃日 · \(quality)", "\(trend.activeDayCount) active days · \(quality)")
         case .models:
-            let count = snapshot.local?.modelUsage.today.count ?? 0
+            let preview = store.homeStatus(kind: .local).todayPreview
+            let count = preview?.models.count ?? snapshot.local?.modelUsage.today.count ?? 0
             return language.text("今日 \(count) 个模型", "\(count) models today")
         case .inference:
             guard let history = snapshot.local?.inferencePerformance else {
@@ -7961,11 +7969,13 @@ struct ModelUsagePanel: View {
     @Environment(\.visualTokens) private var visualTokens
     let modelUsage: ModelUsageBreakdown
     let language: WidgetLanguage
+    var todayPreview: UsageTodayPreview? = nil
+    var historicalDetailsReady = true
 
     private var periodItems: [ModelUsageItem] {
         switch period {
         case .today:
-            return modelUsage.today
+            return todayPreview?.models ?? modelUsage.today
         case .twentyFourHour:
             return modelUsage.twentyFourHour
         case .sevenDay:
@@ -7978,6 +7988,9 @@ struct ModelUsagePanel: View {
     }
 
     private var emptyStateText: String {
+        if period != .today && !historicalDetailsReady {
+            return language.text("历史统计正在补全", "History is being prepared")
+        }
         if !searchText.isEmpty { return language.text("无匹配结果", "No matches") }
         switch period {
         case .today:
@@ -8011,7 +8024,9 @@ struct ModelUsagePanel: View {
                 ) {
                     HStack(spacing: 7) {
                         compactSearchField
-                        Text(language.text("\(items.count) 个模型", "\(items.count) models"))
+                        Text(period == .today && todayPreview != nil
+                             ? language.text("更新中 · \(items.count) 个模型", "Updating · \(items.count) models")
+                             : language.text("\(items.count) 个模型", "\(items.count) models"))
                             .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -8328,6 +8343,7 @@ struct DetailedTokenMetricCard: View {
     let fallbackTokens: Int64?
     let language: WidgetLanguage
     let estimatedCostText: String
+    var updating = false
     @Environment(\.visualTokens) private var visualTokens
 
     private var displayTokens: Int64? {
@@ -8371,7 +8387,15 @@ struct DetailedTokenMetricCard: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
                 Spacer(minLength: 4)
-                CacheHitBadge(rate: cacheHitRate, language: language)
+                if updating {
+                    Text(language.text("更新中", "Updating"))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                } else {
+                    CacheHitBadge(rate: cacheHitRate, language: language)
+                }
             }
 
             TokenSplitBar(tokens: usage?.tokens)
@@ -12113,10 +12137,10 @@ private func localizedReaderMessage(_ message: String, language: WidgetLanguage)
     return message
 }
 
-private func timeOnly(_ date: Date, language: WidgetLanguage = .zh) -> String {
+private func timeOnly(_ date: Date, language: WidgetLanguage = .zh, includeDate: Bool = false) -> String {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: language.isChinese ? "zh_CN" : "en_US_POSIX")
-    formatter.dateFormat = "HH:mm"
+    formatter.dateFormat = includeDate ? "yyyy-MM-dd HH:mm" : "HH:mm"
     return formatter.string(from: date)
 }
 

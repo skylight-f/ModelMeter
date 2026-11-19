@@ -78,7 +78,9 @@ struct AppUpdateMenuRow: View {
         case .checking:
             return language.text("正在检查更新", "Checking for updates")
         case .upToDate:
-            return language.text("已是最新版本", "Up to date")
+            return updateStore.result.latestRelease == nil
+                ? language.text("暂无已发布版本", "No releases published")
+                : language.text("已是最新版本", "Up to date")
         case .failed:
             return language.text("更新检查失败", "Update check failed")
         case .disabled:
@@ -96,6 +98,9 @@ struct AppUpdateMenuRow: View {
         case .checking:
             return language.text("正在读取 GitHub Release", "Reading GitHub Releases")
         case .upToDate:
+            if updateStore.result.latestRelease == nil {
+                return language.text("已检查 \(AppBrand.updateRepository) 的 Release", "Checked \(AppBrand.updateRepository) releases")
+            }
             return language.text("当前版本 \(updateStore.result.currentVersion)", "Current \(updateStore.result.currentVersion)")
         case .failed:
             return language.text("稍后可在设置中重试", "Retry from Settings later")
@@ -199,6 +204,9 @@ struct AppUpdateSettingsRows: View {
         case .checking:
             return language.text("正在读取 GitHub Release", "Reading GitHub Releases")
         case .upToDate:
+            if updateStore.result.latestRelease == nil {
+                return language.text("\(AppBrand.updateRepository) 暂无已发布版本", "No releases published for \(AppBrand.updateRepository)")
+            }
             return language.text("当前版本 \(updateStore.result.currentVersion) 已是最新", "Current \(updateStore.result.currentVersion) is up to date")
         case .failed:
             return updateStore.result.errorMessage ?? language.text("暂时无法检查更新", "Unable to check right now")

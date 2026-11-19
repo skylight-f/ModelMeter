@@ -2,11 +2,12 @@ import Foundation
 
 final class GitHubReleaseUpdateChecker {
     private let releasesURL: URL
+    private let repository: String
     private let cacheURL: URL
     private let session: URLSession
     private let now: () -> Date
     private let minimumAutomaticCheckInterval: TimeInterval
-    private let cacheSchemaVersion = 1
+    private let cacheSchemaVersion = 2
 
     init(
         owner: String = AppBrand.updateOwner,
@@ -16,7 +17,9 @@ final class GitHubReleaseUpdateChecker {
         minimumAutomaticCheckInterval: TimeInterval = 24 * 60 * 60,
         now: @escaping () -> Date = Date.init
     ) {
-        releasesURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases")!
+        let repository = "\(owner)/\(repo)"
+        self.repository = repository.lowercased()
+        releasesURL = URL(string: "https://api.github.com/repos/\(repository)/releases")!
         cacheURL = cacheDirectory.appendingPathComponent(AppBrand.updateCacheFileName, isDirectory: false)
         self.session = session
         self.minimumAutomaticCheckInterval = minimumAutomaticCheckInterval
@@ -52,7 +55,7 @@ final class GitHubReleaseUpdateChecker {
         var request = URLRequest(url: releasesURL)
         request.timeoutInterval = 10
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("codexU/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        request.setValue("\(AppBrand.displayName)/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         if let etag = cached?.etag {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
@@ -231,7 +234,8 @@ final class GitHubReleaseUpdateChecker {
     private func readCache() -> AppUpdateCache? {
         guard let data = try? Data(contentsOf: cacheURL),
               let cache = try? AppUpdateJSON.decoder.decode(AppUpdateCache.self, from: data),
-              cache.schemaVersion == cacheSchemaVersion
+              cache.schemaVersion == cacheSchemaVersion,
+              cache.repository == repository
         else { return nil }
         return cache
     }
@@ -239,6 +243,7 @@ final class GitHubReleaseUpdateChecker {
     private func writeCache(result: AppUpdateResult, etag: String?, checkedAt: Date) {
         let cache = AppUpdateCache(
             schemaVersion: cacheSchemaVersion,
+            repository: repository,
             checkedAt: checkedAt,
             etag: etag,
             result: result

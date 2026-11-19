@@ -246,9 +246,12 @@ final class UsageRefreshCoordinator {
             runtimes[scope] = runtimeWith(old, local: local, taskBoard: old.snapshot.taskBoard, observedAt: result.observedAt)
             statuses[key] = HomeLoadStatus(phase: .ready, observedAt: result.observedAt,
                 hasDetails: result.hasDetails || statuses[key]?.hasDetails == true,
-                retainedHistorySources: result.retainedHistorySources)
+                retainedHistorySources: result.retainedHistorySources,
+                todayPreview: result.todayPreview)
         } else {
             statuses[key, default: HomeLoadStatus()].phase = .background
+            statuses[key, default: HomeLoadStatus()].todayPreview = result.todayPreview
+            if result.todayPreview != nil { statuses[key]?.historyError = nil }
         }
         let leadershipKey = HomeDataKey(scope: nil, kind: .leadership)
         if let value = result.leadership, result.leadershipComplete {

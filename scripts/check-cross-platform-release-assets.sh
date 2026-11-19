@@ -14,7 +14,7 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
 fi
 
 mac_asset() {
-  printf '%s/%s' "$DIST_ROOT" "codexU-${VERSION}-mac-$1.dmg"
+  printf '%s/%s' "$DIST_ROOT" "AgentDesk-${VERSION}-mac-$1.dmg"
 }
 
 windows_asset() {
@@ -56,4 +56,4 @@ for asset in "${ASSETS[@]}"; do
   echo "verified: $asset"
 done
 
-echo "Cross-platform release assets verified for codexU $VERSION"
+echo "Cross-platform release assets verified for version $VERSION"

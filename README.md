@@ -209,7 +209,7 @@ Developer ID 签名和 Apple notarization 流程见 [DISTRIBUTION.md](DISTRIBUTI
 - MimoCode 本机 token、趋势、项目、工具、Skill 与任务：读取 MimoCode 本机数据库（默认 `~/.local/share/mimocode/mimocode.db`）中的 message、session、project、part 和 task 结构化字段。项目和趋势按消息 token 事件聚合，工具 Token 按 session 内调用占比估算；Skill 只使用结构化加载记录，并在数据库明确给出路径且文件仍可读取时读取对应 `SKILL.md`，用于计算静态字节数和 token 估算，不展示或保存正文。任务优先采用本机 task 状态，缺失时以 session 活动/归档元数据回退。
 - MimoCode 定时任务：只读取已识别项目内格式合法且可验证的 `.mimocode/scheduled_tasks.json`，使用任务标识、类型、周期、创建时间和最近运行时间等必要元数据计算展示；prompt 仅用于确认记录结构，不展示或持久化正文。记录缺失、格式无效或规则无法可靠解释时不猜测定时安排或下次运行时间。
 - MimoCode 成本：优先采用 `message.data.cost` 中由 MimoCode 计算并记录的非零 USD 上游估算；上游零值也可能代表缺少价格元数据，因此按未知处理。缺失时，仅在模型、厂商、币种和价格口径能够确认时按对应币种作 API 等效估算。上游值和本地估算都只是本机统计参考，不代表官方账单、订阅扣费或最终结算；不同币种不会相加，今日、近 7 天、本月、累计及每日趋势分别检查覆盖，未知或覆盖不完整的范围不会伪造成 0 或部分费用。
-- 更新检测：默认访问 GitHub Releases API，读取 `shanggqm/codexU` 的公开 release 元数据，并把检查结果缓存到 `~/Library/Caches/codexU/update-check.json`。
+- 更新检测：默认读取 [skylight-f/ModelMeter](https://github.com/skylight-f/ModelMeter/releases) 的公开 Release 元数据，并按仓库验证本地更新缓存。
 
 当前 Codex 额度 API 暴露的是滚动窗口百分比和重置时间，不暴露绝对配额数量；Claude Code 首版只读取本地历史记录和可选 active snapshot，不代表 Claude.ai 官方账单。MimoCode 本机数据库同样不是权威额度或账单接口，codexU 不会用本机 token 或成本记录推导剩余额度。更完整的数据口径和回退策略见 [RESEARCH.md](RESEARCH.md)。
 

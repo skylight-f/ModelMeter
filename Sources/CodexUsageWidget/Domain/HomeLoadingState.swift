@@ -18,6 +18,7 @@ struct HomeLoadStatus: Equatable {
     var hasDetails: Bool = false
     var historyError: UsageIndexError?
     var retainedHistorySources = 0
+    var todayPreview: UsageTodayPreview? = nil
 
     var isWaiting: Bool { phase == .waiting || phase == .refreshing }
 
@@ -45,6 +46,9 @@ struct HomeLoadStatus: Equatable {
             default:
                 return language.text("历史读取失败 · 稍后重试", "History read failed · retrying")
             }
+        }
+        if todayPreview != nil {
+            return language.text("已显示部分今日用量 · 更新中", "Partial usage for today · updating")
         }
         if retainedHistorySources > 0 {
             return language.text("已更新 · 部分历史沿用本地索引", "Updated · some history retained from local index")

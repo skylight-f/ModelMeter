@@ -1,5 +1,11 @@
 import Foundation
 
+struct UsageTodayPreview: Equatable {
+    let usage: PricedTokenUsage
+    let models: [ModelUsageItem]
+    let observedAt: Date
+}
+
 struct UsageArchivePresentation {
     let local: LocalUsage
     let observedAt: Date
@@ -10,6 +16,7 @@ struct UsageArchivePresentation {
     var leadershipComplete = false
     var scope: RuntimeScope = .codex
     var retainedHistorySources = 0
+    var todayPreview: UsageTodayPreview? = nil
 }
 
 extension UsageIndexStore {
@@ -95,7 +102,9 @@ extension UsageIndexStore {
             }
         }
         let threadCount = Int(try scalar("SELECT count(*) FROM build_member WHERE build_id=?", [.text(manifest.buildID)]) ?? 0)
-        guard manifest.missingSources == 0 || threadCount > 0 else { return nil }
+        let todayPreview = try archiveTodayPreview(context: context, day: todayKey, runtime: runtime,
+            minimumRevision: manifest.missingSources == 0 ? manifest.publicationRevision : 0)
+        guard manifest.missingSources == 0 || threadCount > 0 || todayPreview != nil else { return nil }
         let counts = try rows("""
             SELECT sum(json_extract(d.payload,'$.parsedFileCount')),sum(json_extract(d.payload,'$.tokenEventCount'))
             FROM source_day d JOIN build_member m ON m.projection_id=d.projection_id
@@ -124,6 +133,27 @@ extension UsageIndexStore {
                                         complete: ["completeAtRevision", "retainedHistory"].contains(row[2].text ?? ""),
                                         revision: manifest.publicationRevision, hasDetails: includeDetails,
                                         scope: runtime == "codex" ? .codex : .claudeCode,
-                                        retainedHistorySources: manifest.retainedSources ?? 0)
+                                        retainedHistorySources: manifest.retainedSources ?? 0,
+                                        todayPreview: todayPreview)
+    }
+
+    private func archiveTodayPreview(context: String, day: String, runtime: String, minimumRevision: Int64) throws -> UsageTodayPreview? {
+        guard let row = try rows("""
+            SELECT d.payload,p.observed_at_ms FROM published_slice p JOIN archive_day d
+              ON d.context_id=p.context_id AND d.revision_id=p.revision_id AND d.day_key=p.day_key
+            WHERE p.context_id=? AND p.domain='archive-today' AND p.runtime=? AND p.day_key=? AND p.revision_id>?
+            """, [.text(context), .text(runtime), .text(day), .integer(minimumRevision)], limit: 1).first,
+              let payload = row[0].text, let observed = row[1].integer else { return nil }
+        let day = try JSONDecoder().decode(UsageArchivedDay.self, from: Data(payload.utf8))
+        var usage = PricedTokenUsage.zero
+        var models = IndexedModelUsageAccumulator()
+        for value in day.dimensions.values {
+            usage.tokens = try checkedTokenSum(usage.tokens, value.tokens)
+            usage.estimatedCostUSD += value.estimatedCostUSD
+            usage.usesReferencePricing = usage.usesReferencePricing || value.usesReferencePricing
+            try models.add(value)
+        }
+        guard usage.tokens.visibleTotalTokens > 0 else { return nil }
+        return UsageTodayPreview(usage: usage, models: models.items, observedAt: Date(timeIntervalSince1970: Double(observed) / 1000))
     }
 }

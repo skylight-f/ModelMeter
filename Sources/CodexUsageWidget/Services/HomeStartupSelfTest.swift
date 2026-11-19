@@ -64,11 +64,20 @@ enum HomeStartupSelfTest {
             let previousLeadership = latest?.snapshot.leadership
             var partial = UsageArchivePresentation(local: partialLocal, observedAt: context.now, complete: false, revision: 1)
             partial.leadership = .empty
+            let preview = UsageTodayPreview(usage: PricedTokenUsage(
+                tokens: TokenBreakdown(inputTokens: 0, cachedInputTokens: 0, outputTokens: 12,
+                    reasoningOutputTokens: 0, totalTokens: 12),
+                estimatedCostUSD: 0, usesReferencePricing: false),
+                models: [], observedAt: context.now)
+            partial.todayPreview = preview
             coordinator.acceptHistoryArchive(partial)
             expect(latest?.snapshot.runtime(for: .codex)?.snapshot.local?.todayTokens == 431,
                    "partial archive must not replace complete cached totals")
             expect(status(latest, .codex, .local)?.observedAt == observedAt,
                    "partial archive must not claim a new complete observation time")
+            expect(status(latest, .codex, .local)?.todayPreview == preview
+                   && status(latest, .codex, .local)?.label(.zh, kind: .local).contains("更新中") == true,
+                   "today's available usage must be published separately and marked as updating")
             expect(latest?.snapshot.leadership.defaultReport?.score == previousLeadership?.defaultReport?.score,
                    "partial leadership must not replace the previous score")
             coordinator.acceptHistoryFailure(.diskFull)
@@ -82,6 +91,8 @@ enum HomeStartupSelfTest {
             coordinator.acceptHistoryArchive(recovered)
             expect(status(latest, .codex, .local)?.historyError == nil,
                    "a successful complete archive must clear the history error")
+            expect(status(latest, .codex, .local)?.todayPreview == nil,
+                   "a complete archive must replace the partial daily result")
             var retained = recovered
             retained.retainedHistorySources = 3
             coordinator.acceptHistoryArchive(retained)
